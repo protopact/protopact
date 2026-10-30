@@ -45,6 +45,8 @@ pub const BuildOpts = struct {
     allocator_transient: ?Allocator = null,
 };
 
+pub const SymbolKind = enum { @"struct", @"enum", protocol, @"const" };
+
 pub const LoadError = struct {
     pub const Details = union(enum) {
         invalid_utf8,
@@ -56,6 +58,15 @@ pub const LoadError = struct {
             name: []const u8,
             path: []const u8,
             range: ast.Range,
+        },
+        import_path_not_found,
+        import_needs_alias,
+        import_alias_invalid,
+        multiple_bare_imports,
+        unknown_member,
+        unexpected_module_as_symbol,
+        unexpected_symbol_in_embed: struct {
+            kind: SymbolKind,
         },
     };
 
@@ -74,6 +85,14 @@ pub const BuildResult = struct {
     errors: []const LoadError,
 };
 
+const SymbolDependencies = struct {
+
+    // Dependency adjacency vector for symbol id S is targets[edges[S]..edges[S+1]]
+
+    edges: []u32 = &.{},
+    targets: std.ArrayList(u32) = .empty,
+};
+
 const ModuleBuilder = struct {
     io: std.Io,
     allocator_output: Allocator,
@@ -88,12 +107,45 @@ const ModuleBuilder = struct {
     next_module_id: ModuleId = 1,
     files: std.ArrayList(File) = .empty,
 
+    dependencies: SymbolDependencies = .{}, // prepared in phase 2
+
     const SymbolId = u32;
     const TypeId = u32;
     const ModuleId = u32;
 
     const File = struct {
         path: []const u8,
+        document: ast.Document,
+        imports: std.ArrayList(Import), // prepared in phase 2
+        bare_import: ?*const Import,
+
+        inline fn findImport(self: *File, name: []const u8) ?*Import {
+            for (self.imports.items) |*import| if (std.mem.eql(u8, import.name, name)) {
+                return import;
+            };
+            
+            return null;
+        }
+    };
+
+    const Import = struct {
+        name: []const u8,
+        module: *Node,
+        used: bool,
+
+        fn isValidName(name: []const u8) bool {
+            if (name.len == 0) {
+                return false;
+            }
+            if (name[0] != '_' and !std.ascii.isAlphabetic(name[0])) {
+                return false;
+            }
+            for (name[1..]) |char| switch (char) {
+                '_', 'a' ... 'z', 'A' ... 'Z', '0' ... '9' => {},
+                else => return false,
+            };
+            return true;
+        }
     };
 
     const Symbol = struct {
@@ -102,22 +154,30 @@ const ModuleBuilder = struct {
             enum_def: *const ast.Enum,
             protocol_def: *const ast.Protocol,
             constant_def: *const ast.Constant,
-            // ... other types.
+
+            fn rangeOfName(self: *const Decl) ?ast.Range {
+                return switch (self.*) {
+                    .struct_def => |v| v.name.range,
+                    .enum_def => |v| v.name.range, 
+                    .protocol_def => |v| v.name.range, 
+                    .constant_def => |v| v.name.range, 
+                };
+            }
+
+            inline fn kind(self: *const Decl) SymbolKind {
+                return switch (self.*) {
+                    .struct_def => .@"struct",
+                    .enum_def => .@"enum", 
+                    .protocol_def => .protocol, 
+                    .constant_def => .@"const", 
+                };
+            }
         };
 
         name: []const u8,
         module: *Node,
         file_index: u32,
         decl: Decl,
-
-        fn rangeOfName(decl: Decl) ?ast.Range {
-            return switch (decl) {
-                .struct_def => |v| v.name.range,
-                .enum_def => |v| v.name.range, 
-                .protocol_def => |v| v.name.range, 
-                .constant_def => |v| v.name.range, 
-            };
-        }
     };
 
     const SymbolKey = struct {
@@ -161,6 +221,17 @@ const ModuleBuilder = struct {
         // TODO: I should register the annotations here as well.
 
         // TODO: add methods for finding, inserting and resolving.
+
+        fn resolveModule(self: *Node, name: []const u8) ?*Node {
+            var cursor: *Node = self.first_child orelse return null;
+
+            while (true) {
+                if (std.mem.eql(u8, name, cursor.name)) {
+                    return cursor;
+                }
+                cursor = cursor.next_sibling orelse return null;
+            }
+        }
     };
 
     fn init(allocator: Allocator, io: std.Io, opts: BuildOpts) ModuleBuilder {
@@ -184,6 +255,7 @@ const ModuleBuilder = struct {
         file_index: u32,
         decl: Symbol.Decl,
     ) BuildError!SymbolRegisterResult {
+        // TODO: Make sure we return an error on conflict
         // First make sure the symbol is not already registered.
         const result = try self.symbols_cache.getOrPut(
             self.allocator_transient,
@@ -202,12 +274,12 @@ const ModuleBuilder = struct {
                     .duplicated_symbol = .{
                         .name = name,
                         .path = existing_file.path,
-                        .range = Symbol.rangeOfName(existing_symbol.decl) orelse @panic("unexpected symbol"),
+                        .range = existing_symbol.decl.rangeOfName() orelse @panic("unexpected symbol"),
                     },
                 },
-                .location = .{ .range = Symbol.rangeOfName(decl) orelse @panic("unexpected symbol") }
+                .location = .{ .range = decl.rangeOfName() orelse @panic("unexpected symbol") }
             };
-            try self.errors.append(self.allocator_transient, load_error);
+            try self.addError(load_error);
 
             // Issue an error indicating that this symbol is a duplicate and is already defined elsewhere.
             return .{ .symbol = existing_symbol, .found_existing = true };
@@ -229,15 +301,109 @@ const ModuleBuilder = struct {
     inline fn createModule(self: *ModuleBuilder, name: []const u8) Allocator.Error!*Node {
         var new_node: *Node = try self.allocator_transient.create(Node);
         new_node.* = std.mem.zeroes(Node);
-        new_node.name = try self.allocator_transient.dupe(u8, name);
+        new_node.name = name;
         new_node.id = self.next_module_id;
         self.next_module_id += 1;
         return new_node;
     }
 
-    fn getOrCreateModule(self: *ModuleBuilder, path: []const u8) Allocator.Error!*Node {
-        // TODO: the name of the module has to get sanitized.
-        const module_path = path[0..std.mem.lastIndexOfScalar(u8, path, '/') orelse path.len];
+    fn resolveModule(self: *ModuleBuilder, module_path: []const u8) ?*Node {
+        std.debug.assert(module_path.len != 0);
+
+        var cursor: *Node = &self.modules;
+        var it = std.Io.Dir.path.componentIterator(module_path);
+        while (it.next()) |segment| {
+            cursor = cursor.first_child orelse return null;
+
+            while (true) {
+                if (std.mem.eql(u8, segment.name, cursor.name)) {
+                    break;
+                }
+                cursor = cursor.next_sibling orelse return null;
+            }
+        }
+        return cursor;
+    }
+
+    fn resolveSymbolAtKeyPath(
+        self: *ModuleBuilder,
+        symbol: *Symbol,
+        keypath: ast.KeyPath
+    ) Allocator.Error!?SymbolId {
+        //
+        // Need to resolve a keypath relative to symbol.
+        // If keypath is made up of a single segment, then look into the symbol's module to resolve
+        // the symbol.
+        //
+        // If keypath has multiple segments, then it is resolving a symbol from an import statement.
+        // In this case, use the first segment to find the related import and derive the starting module
+        // and then keep iterating the modules until no module can be found. Then resolve the symbol in
+        // the last module, ensuring that no more segments are remaining.
+        //
+        const util = struct {
+            inline fn err(
+                s: *ModuleBuilder, file: *const File, details: LoadError.Details, range: ast.Range
+            ) Allocator.Error!?SymbolId {
+                try s.addError(.{
+                    .details = details,
+                    .path = file.path,
+                    .location = .{ .range = range },
+                });
+                return null;
+            }
+        };
+        const file: *File = &self.files.items[symbol.file_index];
+        if (keypath.markers.len == 0) {
+            // Local search only
+            for (symbol.module.symbols.items) |symbol_id| {
+                if (std.mem.eql(u8, self.symbols.items[symbol_id].name, keypath.content)) {
+                    return symbol_id;
+                }
+            }
+            // No symbol matching the name is found, see if there exists an import matching the same name.
+            if (file.findImport(keypath.content) != null) {
+                return util.err(self, file, .unexpected_module_as_symbol, keypath.range);
+            }
+
+            return util.err(self, file, .unknown_member, keypath.range);
+        }
+
+        // Module resolution necessary: resolve the import to find the starting module.
+        var keypath_it = keypath.iterator();
+        var node: *Node = blk: {
+            const first_segment = keypath_it.next() orelse @panic("non-zero marker length keypath yields no segment");
+            if (file.findImport(first_segment.content)) |import| {
+                break :blk import.module;
+            }
+            return util.err(self, file, .unknown_member, first_segment.range);
+        };
+
+        while (keypath_it.next()) |segment| {
+            node = node.resolveModule(segment.content) orelse  {
+                // either find a symbol or return an error.
+                for (node.symbols.items) |symbol_id| {
+                    if (std.mem.eql(u8, self.symbols.items[symbol_id].name, segment.content)) {
+                        if (keypath_it.next()) |next_segment| {
+                            return util.err(self, file, .unknown_member, next_segment.range);
+                        }
+                        return symbol_id;
+                    }
+                }
+                return util.err(self, file, .unknown_member, segment.range);
+            };
+        }
+
+        return util.err(self, file, .unexpected_module_as_symbol, keypath.range);
+    }
+
+    inline fn addError(self: *ModuleBuilder, err: LoadError) Allocator.Error!void {
+        try self.errors.append(self.allocator_transient, err);
+    }
+
+    // Create module nodes in the trie for the given source file path.
+    fn getOrCreateModule(self: *ModuleBuilder, filepath: []const u8) Allocator.Error!*Node {
+        // TODO: the name of the module has to get sanitized?
+        const module_path = filepath[0..std.mem.lastIndexOfScalar(u8, filepath, '/') orelse filepath.len];
         var it = std.Io.Dir.path.componentIterator(module_path);
         var cursor: *Node = &self.modules;
         while (it.next()) |segment| {
@@ -315,8 +481,110 @@ const ModuleBuilder = struct {
         }
     }
 
+    fn resolveImports(self: *ModuleBuilder) BuildError!void {
+        for (self.files.items) |*file| {
+            for (file.document.imports) |import_spec| {
+                // Resolve the module!
+                const node = self.resolveModule(import_spec.path.value) orelse {
+                    try self.addError(.{
+                        .details = .import_path_not_found,
+                        .path = file.path,
+                        .location = .{ .range = import_spec.path.range },
+                    });
+                    continue;
+                };
+                const name = blk: {
+                    if (import_spec.alias) |alias| {
+                        if (!Import.isValidName(alias.value)) {
+                            try self.addError(.{
+                                .details = .import_alias_invalid,
+                                .path = file.path,
+                                .location = .{ .range = alias.range },
+                            });
+                            continue;
+                        }
+                        break :blk alias.value;
+                    } else if (!Import.isValidName(node.name)) {
+                        try self.addError(.{
+                            .details = .import_needs_alias,
+                            .path = file.path,
+                            .location = .{ .range = import_spec.path.range },
+                        });
+                        continue;
+                    }
+
+                    break :blk node.name;
+                };
+                const import = try file.imports.addOne(self.allocator_transient);
+                import.name = name;
+                import.module = node;
+                import.used = false;
+                if (import_spec.bare) {
+                    if (file.bare_import != null) {
+                        try self.addError(.{
+                            .details = .multiple_bare_imports,
+                            .path = file.path,
+                            .location = .{ .range = import_spec.range },
+                        });
+                        continue;
+                    }
+                    file.bare_import = import;
+                }
+                std.log.info(
+                    "Resolved import {s} (path={s}) in file {s}",
+                    .{ import.name, import_spec.path.value, file.path }
+                );
+            }
+        }
+    }
+
     fn bindSymbols(self: *ModuleBuilder) BuildError!void {
-        _ = self;
+        // In this phase, we must build the adjacency vector.
+        // Let L represent the number of symbols registered.
+        // We must prepare an array that holds L+1 which holds the
+        // start & end indices into the adjacency data vector.
+        // We should also reserve at least L/2 entries for this
+        // adjacency data vector to ensure we don't allocate too
+        // frequently.
+        self.dependencies.edges = try self.allocator_transient.alloc(u32, self.symbols.items.len + 1);
+        try self.dependencies.targets.resize(self.allocator_transient, self.symbols.items.len / 2);
+
+        // Prepare the import space in each file.
+        try self.resolveImports();
+
+        var index: u32 = 0;
+
+        for (self.symbols.items, 0..) |*symbol, symbol_id| {
+            // TODO: allow plug-ins to load modules here, say for reading a proto file or an open API doc.
+            self.dependencies.edges[symbol_id] = index;
+            switch (symbol.decl) {
+                .struct_def => |x| {
+                    for (x.members) |member| switch (member) {
+                        .embed => |y| if (try self.resolveSymbolAtKeyPath(symbol, y)) |id| {
+                            const decl: *const Symbol.Decl = &self.symbols.items[id].decl; 
+                            switch (decl) {
+                                .struct_def => {
+                                    try self.dependencies.targets.append(self.allocator_transient, id);
+                                    index += 1;
+                                },
+                                else => try self.addError(.{
+                                    .path = self.files.items[symbol.file_index].path,
+                                    .location = .{ .range = y.range },
+                                    .details = .{ .unexpected_symbol_in_embed = .{ .kind = decl.kind() } },
+                                }),
+                            }
+                        },
+                        .field => |y| {
+                            // what do we do with the data type?
+                            _ = y;
+                        },
+                    };
+                },
+                .enum_def => {},
+                .constant_def => {},
+                .protocol_def => {},
+            }
+        }
     }
 
     fn start(self: *ModuleBuilder) BuildError!void {
@@ -336,10 +604,7 @@ const ModuleBuilder = struct {
     fn addFile(self: *ModuleBuilder, path: []const u8, content: []const u8) BuildError!void {
         const result = parser.parse(self.allocator_transient, content, .{}) catch |err| switch (err) {
             error.InvalidUtf8 => {
-                try self.errors.append(
-                    self.allocator_transient,
-                    .{ .path = path, .location = null, .details = .invalid_utf8 },
-                );
+                try self.addError(.{ .path = path, .location = null, .details = .invalid_utf8 });
                 return;
             },
             error.OutOfMemory => |e| return e,
@@ -347,6 +612,9 @@ const ModuleBuilder = struct {
 
         const file = try self.files.addOne(self.allocator_transient);
         file.path = try self.allocator_transient.dupe(u8, path);
+        file.document = result.document;
+        file.bare_import = null;
+        file.imports = .empty;
         const file_index: u32 = @intCast(self.files.items.len - 1);
 
         if (!result.ok()) {
@@ -358,7 +626,7 @@ const ModuleBuilder = struct {
                         .range => |range| break :blk .{ .range = range },
                     } else break :blk null;
                 };
-                try self.errors.append(self.allocator_transient, .{
+                try self.addError(.{
                     .path = file.path,
                     .location = err_location,
                     .details = .{
@@ -372,18 +640,18 @@ const ModuleBuilder = struct {
         }
 
         // Create the module entry and go over the symbols and register all of them.
-        const module: *Node = try self.getOrCreateModule(path);
-        for (result.document.structs) |struct_def| {
-            _ = try self.registerSymbol(module, struct_def.name.value, file_index, .{ .struct_def = &struct_def });
+        const module: *Node = try self.getOrCreateModule(file.path);
+        for (result.document.structs) |*struct_def| {
+            _ = try self.registerSymbol(module, struct_def.name.value, file_index, .{ .struct_def = struct_def });
         }
-        for (result.document.enums) |enum_def| {
-            _ = try self.registerSymbol(module, enum_def.name.value, file_index, .{ .enum_def = &enum_def });
+        for (result.document.enums) |*enum_def| {
+            _ = try self.registerSymbol(module, enum_def.name.value, file_index, .{ .enum_def = enum_def });
         }
-        for (result.document.protocols) |protocol_def| {
-            _ = try self.registerSymbol(module, protocol_def.name.value, file_index, .{ .protocol_def = &protocol_def });
+        for (result.document.protocols) |*protocol_def| {
+            _ = try self.registerSymbol(module, protocol_def.name.value, file_index, .{ .protocol_def = protocol_def });
         }
-        for (result.document.constants) |constant_def| {
-            _ = try self.registerSymbol(module, constant_def.name.value, file_index, .{ .constant_def = &constant_def });
+        for (result.document.constants) |*constant_def| {
+            _ = try self.registerSymbol(module, constant_def.name.value, file_index, .{ .constant_def = constant_def });
         }
     }
 };
