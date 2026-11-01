@@ -85,13 +85,6 @@ pub const BuildResult = struct {
     errors: []const LoadError,
 };
 
-const SymbolDependencies = struct {
-
-    // Dependency adjacency vector for symbol id S is targets[edges[S]..edges[S+1]]
-
-    edges: []u32 = &.{},
-    targets: std.ArrayList(u32) = .empty,
-};
 
 const ModuleBuilder = struct {
     io: std.Io,
@@ -109,9 +102,26 @@ const ModuleBuilder = struct {
 
     dependencies: SymbolDependencies = .{}, // prepared in phase 2
 
-    const SymbolId = u32;
+    const SymbolId = u31;
     const TypeId = u32;
     const ModuleId = u32;
+
+    const SymbolDependencies = struct {
+
+        // Dependency adjacency vector for symbol id S is targets[edges[S]..edges[S+1]]
+        // the high 31 bits represent the actual index, the least significant bit represents weakness.
+
+        const Dependency = packed struct (u32) { strong: bool, index: SymbolId };
+
+        edges: std.ArrayList(u32) = .empty,
+        targets: std.ArrayList(Dependency) = .empty,
+        index: usize = 0,
+
+        fn recordNextSymbol(self: *SymbolDependencies) void {
+            self.edges.items[self.index] = @intCast(self.targets.items.len);
+            self.index += 1;
+        }
+    };
 
     const File = struct {
         path: []const u8,
@@ -292,7 +302,7 @@ const ModuleBuilder = struct {
         symbol_ptr.file_index = file_index;
         symbol_ptr.module = module;
 
-        const symbol_id: u32 = @intCast(self.symbols.items.len - 1);
+        const symbol_id: SymbolId = @intCast(self.symbols.items.len - 1);
         result.value_ptr.* = symbol_id;
         try module.symbols.append(self.allocator_transient, symbol_id);
         return .{ .symbol = symbol_ptr, .found_existing = false };
@@ -530,12 +540,67 @@ const ModuleBuilder = struct {
                     }
                     file.bare_import = import;
                 }
-                std.log.info(
-                    "Resolved import {s} (path={s}) in file {s}",
-                    .{ import.name, import_spec.path.value, file.path }
-                );
             }
         }
+    }
+
+    fn bindStruct(
+        self: *ModuleBuilder, symbol: *Symbol, doc: *const ast.Document, x: *const ast.Struct
+    ) BuildError!void {
+        self.dependencies.recordNextSymbol();
+        _ = doc;
+
+        for (x.members) |member| switch (member) {
+            .embed => |y| if (try self.resolveSymbolAtKeyPath(symbol, y)) |id| {
+                const decl: *const Symbol.Decl = &self.symbols.items[id].decl;
+                switch (decl.*) {
+                    .struct_def => {
+                        try self.dependencies.targets.append(self.allocator_transient, .{ .index = id, .strong = true });
+                    },
+                    else => try self.addError(.{
+                        .path = self.files.items[symbol.file_index].path,
+                        .location = .{ .range = y.range },
+                        .details = .{ .unexpected_symbol_in_embed = .{ .kind = decl.kind() } },
+                    }),
+                }
+            },
+            .field => |y| switch (y.data_type.value.kind) {
+                .name => |ref| switch (ref) {
+                    .ptr => |type_ptr| {
+                        _ = type_ptr;
+                    },
+                    .ref => |item| if (try self.resolveSymbolAtKeyPath(symbol, item)) |id| {
+                        const decl: *const Symbol.Decl = &self.symbols.items[id].decl;
+                        switch (decl.*) {
+                            .struct_def, .enum_def => {
+                                try self.dependencies.targets.append(
+                                    self.allocator_transient, .{
+                                        .index = id,
+                                        .strong = !y.data_type.value.nullable,
+                                    },
+                                );
+                            },
+                            else => try self.addError(.{
+                                .path = self.files.items[symbol.file_index].path,
+                                .location = .{ .range = y.range },
+                                .details = .{ .unexpected_symbol_in_embed = .{ .kind = decl.kind() } },
+                            }),
+                        }
+                    },
+                },
+                .list => {},
+                .map => {},
+                .oneof => @panic("this is not supported because we are going to change it"),
+                .invalid => {},
+            },
+        };
+        // NOTE: RESUME HERE
+        //       We would like to build a deduped hash map of types per module builder that contains
+        //       all of the types. You can index into the types and use that as a type reference.
+        //       During the binding phase, we construct the named anonymous types. Name can possibly be derived
+        //       or can be named (requires language update).
+        //       The other interned types are sort of copied as-is with some nits. ??Type is not allowed.
+        //       You also use a hash map to deupe them.
     }
 
     fn bindSymbols(self: *ModuleBuilder) BuildError!void {
@@ -546,40 +611,20 @@ const ModuleBuilder = struct {
         // We should also reserve at least L/2 entries for this
         // adjacency data vector to ensure we don't allocate too
         // frequently.
-        self.dependencies.edges = try self.allocator_transient.alloc(u32, self.symbols.items.len + 1);
+        // TODO: Maybe we should be a bit more eager in case we have minted types?
+        try self.dependencies.edges.resize(self.allocator_transient, self.symbols.items.len + 1);
         try self.dependencies.targets.resize(self.allocator_transient, self.symbols.items.len / 2);
 
         // Prepare the import space in each file.
         try self.resolveImports();
 
-        var index: u32 = 0;
-
         for (self.symbols.items, 0..) |*symbol, symbol_id| {
             // TODO: allow plug-ins to load modules here, say for reading a proto file or an open API doc.
-            self.dependencies.edges[symbol_id] = index;
+            // FIX: update this with the new dependency code.
+            _ = symbol_id;
+            // self.dependencies.edges[symbol_id] = index;
             switch (symbol.decl) {
-                .struct_def => |x| {
-                    for (x.members) |member| switch (member) {
-                        .embed => |y| if (try self.resolveSymbolAtKeyPath(symbol, y)) |id| {
-                            const decl: *const Symbol.Decl = &self.symbols.items[id].decl; 
-                            switch (decl) {
-                                .struct_def => {
-                                    try self.dependencies.targets.append(self.allocator_transient, id);
-                                    index += 1;
-                                },
-                                else => try self.addError(.{
-                                    .path = self.files.items[symbol.file_index].path,
-                                    .location = .{ .range = y.range },
-                                    .details = .{ .unexpected_symbol_in_embed = .{ .kind = decl.kind() } },
-                                }),
-                            }
-                        },
-                        .field => |y| {
-                            // what do we do with the data type?
-                            _ = y;
-                        },
-                    };
-                },
+                .struct_def => |x| try self.bindStruct(symbol, &self.files.items[symbol.file_index].document, x),
                 .enum_def => {},
                 .constant_def => {},
                 .protocol_def => {},
