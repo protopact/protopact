@@ -168,17 +168,6 @@ const ModuleBuilder = struct {
         };
         const Map = struct { key: TypeId, value: Ref };
 
-        const Context = struct {
-            pub fn hash(_: Context, a: Type) u64 {
-                var hasher: std.hash.Wyhash = .init(0);
-                std.hash.autoHash(&hasher, a);
-                return hasher.final();
-            }
-            pub fn eql(_: Context, a: Type, b: Type) bool {
-                return std.meta.eql(a, b);
-            }
-        };
-
         primitive: Primitive,
         named: SymbolId,
         list: Ref,
@@ -187,19 +176,30 @@ const ModuleBuilder = struct {
     };
 
     const TypeArray = struct {
-        types: std.ArrayList(Type) = .empty,
-        table: std.HashMapUnmanaged(Type, TypeId, Type.Context, 80) = .empty,
+        map: std.array_hash_map.Custom(Type, void, TypeArray.Context, false) = .empty,
+
+        const Context = struct {
+            pub fn hash(_: Context, a: Type) u32 {
+                var hasher: std.hash.Wyhash = .init(0);
+                std.hash.autoHash(&hasher, a);
+                return @truncate(hasher.final());
+            }
+            pub fn eql(_: Context, a: Type, b: Type, _: usize) bool {
+                return std.meta.eql(a, b);
+            }
+        };
+
+        fn putAssumeCapacity(self: *TypeArray, key: Type) void {
+            self.map.putAssumeCapacity(key, {});
+        }
 
         fn addType(self: *TypeArray, allocator: Allocator, key: Type) Allocator.Error!TypeId {
-            const it = try self.table.getOrPut(allocator, key);
-            if (it.found_existing) {
-                return it.value_ptr.*;
-            }
+            const result = try self.map.getOrPut(allocator, key);
+            return @intCast(result.index);
+        }
 
-            const type_ptr = try self.types.addOne(allocator);
-            type_ptr.* = key;
-            it.value_ptr.* = @intCast(self.types.items.len - 1);
-            return it.value_ptr.*;
+        fn getTypeAssumeSafe(self: *const TypeArray, type_id: TypeId) Type {
+            return self.map.keys()[type_id];
         }
     };
 
@@ -685,7 +685,6 @@ const ModuleBuilder = struct {
         }
 
         fn resolveKeyPath(self: *TypeInterner, keypath: ast.KeyPath, strong: bool) Allocator.Error!TypeId {
-            std.log.info("keypath: {s}", .{keypath.content});
             const mask: SymbolKind.Mask = comptime .initMany(&.{ .@"struct", .@"enum" });
 
             // Is it a primitive/built-in types?
@@ -755,7 +754,7 @@ const ModuleBuilder = struct {
             .field => |y| {
                 var interner: TypeInterner = .{ .symbol = symbol, .builder = self, .document = document };
                 const ref: Type.Ref = try interner.resolveType(&y.data_type, true);
-                std.log.info("ref: {any}", .{ref});
+                _ = ref;
             },
         };
     }
@@ -773,24 +772,24 @@ const ModuleBuilder = struct {
         try self.dependencies.targets.resize(self.allocator_transient, self.symbols.items.len / 2);
 
         // Insert reserved primitives.
-        try self.types.types.ensureTotalCapacity(self.allocator_transient, 128);
-        self.types.types.appendAssumeCapacity(.unknown);
-        self.types.types.appendAssumeCapacity(.{ .primitive = .string });
-        self.types.types.appendAssumeCapacity(.{ .primitive = .boolean });
-        self.types.types.appendAssumeCapacity(.{ .primitive = .bytes });
-        self.types.types.appendAssumeCapacity(.{ .primitive = .{ .integer = .{ .bits = 8, .signed = false } } });
-        self.types.types.appendAssumeCapacity(.{ .primitive = .{ .integer = .{ .bits = 16, .signed = false } } });
-        self.types.types.appendAssumeCapacity(.{ .primitive = .{ .integer = .{ .bits = 32, .signed = false } } });
-        self.types.types.appendAssumeCapacity(.{ .primitive = .{ .integer = .{ .bits = 64, .signed = false } } });
-        self.types.types.appendAssumeCapacity(.{ .primitive = .{ .integer = .{ .bits = 128, .signed = false } } });
-        self.types.types.appendAssumeCapacity(.{ .primitive = .{ .integer = .{ .bits = 8, .signed = true } } });
-        self.types.types.appendAssumeCapacity(.{ .primitive = .{ .integer = .{ .bits = 16, .signed = true } } });
-        self.types.types.appendAssumeCapacity(.{ .primitive = .{ .integer = .{ .bits = 32, .signed = true } } });
-        self.types.types.appendAssumeCapacity(.{ .primitive = .{ .integer = .{ .bits = 64, .signed = true } } });
-        self.types.types.appendAssumeCapacity(.{ .primitive = .{ .integer = .{ .bits = 128, .signed = true } } });
-        self.types.types.appendAssumeCapacity(.{ .primitive = .{ .float = .float16 } });
-        self.types.types.appendAssumeCapacity(.{ .primitive = .{ .float = .float32 } });
-        self.types.types.appendAssumeCapacity(.{ .primitive = .{ .float = .float64 } });
+        try self.types.map.ensureTotalCapacity(self.allocator_transient, 128);
+        self.types.putAssumeCapacity(.unknown);
+        self.types.putAssumeCapacity(.{ .primitive = .string });
+        self.types.putAssumeCapacity(.{ .primitive = .boolean });
+        self.types.putAssumeCapacity(.{ .primitive = .bytes });
+        self.types.putAssumeCapacity(.{ .primitive = .{ .integer = .{ .bits = 8, .signed = false } } });
+        self.types.putAssumeCapacity(.{ .primitive = .{ .integer = .{ .bits = 16, .signed = false } } });
+        self.types.putAssumeCapacity(.{ .primitive = .{ .integer = .{ .bits = 32, .signed = false } } });
+        self.types.putAssumeCapacity(.{ .primitive = .{ .integer = .{ .bits = 64, .signed = false } } });
+        self.types.putAssumeCapacity(.{ .primitive = .{ .integer = .{ .bits = 128, .signed = false } } });
+        self.types.putAssumeCapacity(.{ .primitive = .{ .integer = .{ .bits = 8, .signed = true } } });
+        self.types.putAssumeCapacity(.{ .primitive = .{ .integer = .{ .bits = 16, .signed = true } } });
+        self.types.putAssumeCapacity(.{ .primitive = .{ .integer = .{ .bits = 32, .signed = true } } });
+        self.types.putAssumeCapacity(.{ .primitive = .{ .integer = .{ .bits = 64, .signed = true } } });
+        self.types.putAssumeCapacity(.{ .primitive = .{ .integer = .{ .bits = 128, .signed = true } } });
+        self.types.putAssumeCapacity(.{ .primitive = .{ .float = .float16 } });
+        self.types.putAssumeCapacity(.{ .primitive = .{ .float = .float32 } });
+        self.types.putAssumeCapacity(.{ .primitive = .{ .float = .float64 } });
 
         // Prepare the import space in each file.
         try self.resolveImports();
