@@ -268,6 +268,7 @@ const ModuleBuilder = struct {
         module: *Node,
         file_index: u32,
         decl: Decl,
+        members: []Type.Ref = &.{},
     };
 
     const SymbolKey = struct {
@@ -747,14 +748,15 @@ const ModuleBuilder = struct {
         self.dependencies.recordNextSymbol();
         const document: *const ast.Document = &self.files.items[symbol.file_index].document;
 
-        for (x.members) |member| switch (member) {
+        symbol.members = try self.allocator_transient.alloc(Type.Ref, x.members.len);
+
+        for (x.members, 0..) |member, idx| switch (member) {
             .embed => |y| if (try self.resolveSymbolAtKeyPath(symbol, y, .initOne(.@"struct"))) |id| {
                 try self.dependencies.targets.append(self.allocator_transient, .{ .index = id, .strong = true });
             },
             .field => |y| {
                 var interner: TypeInterner = .{ .symbol = symbol, .builder = self, .document = document };
-                const ref: Type.Ref = try interner.resolveType(&y.data_type, true);
-                _ = ref;
+                symbol.members[idx] = try interner.resolveType(&y.data_type, true);
             },
         };
     }
