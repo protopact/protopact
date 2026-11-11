@@ -45,7 +45,14 @@ pub const BuildOpts = struct {
     allocator_transient: ?Allocator = null,
 };
 
-pub const SymbolKind = enum { @"struct", @"enum", protocol, @"const" };
+pub const SymbolKind = enum(u8) {
+    @"struct",
+    @"enum",
+    protocol,
+    @"const",
+
+    const Mask = std.EnumSet(SymbolKind);
+};
 
 pub const LoadError = struct {
     pub const Details = union(enum) {
@@ -67,6 +74,10 @@ pub const LoadError = struct {
         unexpected_module_as_symbol,
         unexpected_symbol_in_embed: struct {
             kind: SymbolKind,
+        },
+        unexpected_symbol: struct {
+            actual: SymbolKind,
+            acceptable: SymbolKind.Mask,
         },
     };
 
@@ -99,11 +110,12 @@ const ModuleBuilder = struct {
     modules: Node = std.mem.zeroes(Node), // root module is always available!
     next_module_id: ModuleId = 1,
     files: std.ArrayList(File) = .empty,
+    types: TypeArray = .{},
 
     dependencies: SymbolDependencies = .{}, // prepared in phase 2
 
     const SymbolId = u31;
-    const TypeId = u32;
+    const TypeId = u31;
     const ModuleId = u32;
 
     const SymbolDependencies = struct {
@@ -120,6 +132,74 @@ const ModuleBuilder = struct {
         fn recordNextSymbol(self: *SymbolDependencies) void {
             self.edges.items[self.index] = @intCast(self.targets.items.len);
             self.index += 1;
+        }
+    };
+
+    const Type = union(enum) {
+        const ids = struct {
+            const unknown: TypeId = 0;
+            const string: TypeId = 1;
+            const boolean: TypeId = 2;
+            const bytes: TypeId = 3;
+            const uint8: TypeId = 4;
+            const uint16: TypeId = 5;
+            const uint32: TypeId = 6;
+            const uint64: TypeId = 7;
+            const uint128: TypeId = 8;
+            const int8: TypeId = 9;
+            const int16: TypeId = 10;
+            const int32: TypeId = 11;
+            const int64: TypeId = 12;
+            const int128: TypeId = 13;
+            const float16: TypeId = 14;
+            const float32: TypeId = 15;
+            const float64: TypeId = 16;
+        };
+
+        const Ref = packed struct(u32) { id: TypeId, nullable: bool, };
+        const Integer = struct { bits: u8, signed: bool };
+        const Float = enum { float16, float32, float64 };
+        const Primitive = union(enum) {
+            integer: Integer,
+            float: Float,
+            string,
+            bytes,
+            boolean,
+        };
+        const Map = struct { key: TypeId, value: Ref };
+
+        const Context = struct {
+            pub fn hash(_: Context, a: Type) u64 {
+                var hasher: std.hash.Wyhash = .init(0);
+                std.hash.autoHash(&hasher, a);
+                return hasher.final();
+            }
+            pub fn eql(_: Context, a: Type, b: Type) bool {
+                return std.meta.eql(a, b);
+            }
+        };
+
+        primitive: Primitive,
+        named: SymbolId,
+        list: Ref,
+        map: Map,
+        unknown,
+    };
+
+    const TypeArray = struct {
+        types: std.ArrayList(Type) = .empty,
+        table: std.HashMapUnmanaged(Type, TypeId, Type.Context, 80) = .empty,
+
+        fn addType(self: *TypeArray, allocator: Allocator, key: Type) Allocator.Error!TypeId {
+            const it = try self.table.getOrPut(allocator, key);
+            if (it.found_existing) {
+                return it.value_ptr.*;
+            }
+
+            const type_ptr = try self.types.addOne(allocator);
+            type_ptr.* = key;
+            it.value_ptr.* = @intCast(self.types.items.len - 1);
+            return it.value_ptr.*;
         }
     };
 
@@ -338,7 +418,8 @@ const ModuleBuilder = struct {
     fn resolveSymbolAtKeyPath(
         self: *ModuleBuilder,
         symbol: *Symbol,
-        keypath: ast.KeyPath
+        keypath: ast.KeyPath,
+        comptime accepted_kinds: SymbolKind.Mask,
     ) Allocator.Error!?SymbolId {
         //
         // Need to resolve a keypath relative to symbol.
@@ -366,8 +447,16 @@ const ModuleBuilder = struct {
         if (keypath.markers.len == 0) {
             // Local search only
             for (symbol.module.symbols.items) |symbol_id| {
-                if (std.mem.eql(u8, self.symbols.items[symbol_id].name, keypath.content)) {
-                    return symbol_id;
+                const target: *const Symbol = &self.symbols.items[symbol_id];
+                if (std.mem.eql(u8, target.name, keypath.content)) {
+                    const actual_kind = target.decl.kind();
+                    if (accepted_kinds.contains(actual_kind)) {
+                        return symbol_id;
+                    }
+                    const details: LoadError.Details = .{
+                        .unexpected_symbol = .{ .acceptable = accepted_kinds, .actual = actual_kind },
+                    };
+                    return util.err(self, file, details, keypath.range);
                 }
             }
             // No symbol matching the name is found, see if there exists an import matching the same name.
@@ -392,11 +481,19 @@ const ModuleBuilder = struct {
             node = node.resolveModule(segment.content) orelse  {
                 // either find a symbol or return an error.
                 for (node.symbols.items) |symbol_id| {
-                    if (std.mem.eql(u8, self.symbols.items[symbol_id].name, segment.content)) {
+                    const target: *const Symbol = &self.symbols.items[symbol_id];
+                    if (std.mem.eql(u8, target.name, segment.content)) {
                         if (keypath_it.next()) |next_segment| {
                             return util.err(self, file, .unknown_member, next_segment.range);
                         }
-                        return symbol_id;
+                        const actual_kind = target.decl.kind();
+                        if (accepted_kinds.contains(actual_kind)) {
+                            return symbol_id;
+                        }
+                        const details: LoadError.Details = .{
+                            .unexpected_symbol = .{ .acceptable = accepted_kinds, .actual = actual_kind },
+                        };
+                        return util.err(self, file, details, segment.range);
                     }
                 }
                 return util.err(self, file, .unknown_member, segment.range);
@@ -544,63 +641,123 @@ const ModuleBuilder = struct {
         }
     }
 
-    fn bindStruct(
-        self: *ModuleBuilder, symbol: *Symbol, doc: *const ast.Document, x: *const ast.Struct
-    ) BuildError!void {
-        self.dependencies.recordNextSymbol();
-        _ = doc;
+    const TypeInterner = struct {
+        builder: *ModuleBuilder,
+        document: *const ast.Document,
+        symbol: *Symbol,
 
-        for (x.members) |member| switch (member) {
-            .embed => |y| if (try self.resolveSymbolAtKeyPath(symbol, y)) |id| {
-                const decl: *const Symbol.Decl = &self.symbols.items[id].decl;
-                switch (decl.*) {
-                    .struct_def => {
-                        try self.dependencies.targets.append(self.allocator_transient, .{ .index = id, .strong = true });
+        fn resolveType(
+            self: *TypeInterner, field_type: *const ast.Field.RangedType, strong: bool
+        ) Allocator.Error!Type.Ref {
+            switch (field_type.value.kind) {
+                .name => |x| return self.resolveTypePtr(x, strong and !field_type.value.nullable, field_type.value.nullable),
+                .map => |x| {
+                    const type_id = try self.builder.types.addType(
+                        self.builder.allocator_transient,
+                        .{
+                            .map = .{
+                                .key = try self.resolveKeyPath(x.key, false),
+                                .value = try self.resolveTypePtr(x.value, false, false),
+                            }
+                        },
+                    );
+                    return .{ .id = type_id, .nullable = field_type.value.nullable };
+                },
+                .list => |x| {
+                    const type_id = try self.builder.types.addType(
+                        self.builder.allocator_transient,
+                        .{ .list = try self.resolveTypePtr(x, false, false) },
+                    );
+                    return .{ .id = type_id, .nullable = field_type.value.nullable };
+                },
+                .oneof => @panic("this is not supported because we are going to change it"),
+                .invalid => return .{ .id = Type.ids.unknown, .nullable = false },
+            }
+        }
+
+        fn resolveTypePtr(
+            self: *TypeInterner, field_type_ptr: ast.Field.TypePtr, strong: bool, nullable: bool
+        ) Allocator.Error!Type.Ref {
+            switch (field_type_ptr) {
+                .ref => |keypath| return .{ .id = try self.resolveKeyPath(keypath, strong), .nullable = nullable },
+                .ptr => |ptr| return self.resolveType(&self.document.field_types[ptr], strong),
+            }
+        }
+
+        fn resolveKeyPath(self: *TypeInterner, keypath: ast.KeyPath, strong: bool) Allocator.Error!TypeId {
+            std.log.info("keypath: {s}", .{keypath.content});
+            const mask: SymbolKind.Mask = comptime .initMany(&.{ .@"struct", .@"enum" });
+
+            // Is it a primitive/built-in types?
+            if (keypath.markers.len == 0 and keypath.content.len > 0) {
+                // starts with i? starts with u? starts with f?
+                switch (keypath.content[0]) {
+                    'i' => if (std.fmt.parseInt(u8, keypath.content[1..], 10)) |value| switch (value) {
+                        8 => return Type.ids.int8,
+                        16 => return Type.ids.int16,
+                        32 => return Type.ids.int32,
+                        64 => return Type.ids.int64,
+                        else => return self.builder.types.addType(
+                            self.builder.allocator_transient,
+                            .{ .primitive = .{ .integer = .{ .bits = value, .signed = true } } },
+                        )
+                    } else |_| {},
+                    'u' => if (std.fmt.parseInt(u8, keypath.content[1..], 10)) |value| switch (value) {
+                        8 => return Type.ids.uint8,
+                        16 => return Type.ids.uint16,
+                        32 => return Type.ids.uint32,
+                        64 => return Type.ids.uint64,
+                        else => return self.builder.types.addType(
+                            self.builder.allocator_transient,
+                            .{ .primitive = .{ .integer = .{ .bits = value, .signed = false } } },
+                        )
+                    } else |_| {},
+                    'f' => if (std.fmt.parseInt(u8, keypath.content[1..], 10)) |value| switch (value) {
+                        16 => return Type.ids.float16,
+                        32 => return Type.ids.float32,
+                        64 => return Type.ids.float64,
+                        else => {},
+                    } else |_| {},
+                    's' => if (keypath.content.len == 6 and std.mem.eql(u8, keypath.content, "string")) {
+                        return Type.ids.string;
                     },
-                    else => try self.addError(.{
-                        .path = self.files.items[symbol.file_index].path,
-                        .location = .{ .range = y.range },
-                        .details = .{ .unexpected_symbol_in_embed = .{ .kind = decl.kind() } },
-                    }),
-                }
-            },
-            .field => |y| switch (y.data_type.value.kind) {
-                .name => |ref| switch (ref) {
-                    .ptr => |type_ptr| {
-                        _ = type_ptr;
-                    },
-                    .ref => |item| if (try self.resolveSymbolAtKeyPath(symbol, item)) |id| {
-                        const decl: *const Symbol.Decl = &self.symbols.items[id].decl;
-                        switch (decl.*) {
-                            .struct_def, .enum_def => {
-                                try self.dependencies.targets.append(
-                                    self.allocator_transient, .{
-                                        .index = id,
-                                        .strong = !y.data_type.value.nullable,
-                                    },
-                                );
-                            },
-                            else => try self.addError(.{
-                                .path = self.files.items[symbol.file_index].path,
-                                .location = .{ .range = y.range },
-                                .details = .{ .unexpected_symbol_in_embed = .{ .kind = decl.kind() } },
-                            }),
+                    'b' => {
+                        if (keypath.content.len == 4 and std.mem.eql(u8, keypath.content, "bool")) {
+                            return Type.ids.boolean;
+                        }
+                        if (keypath.content.len == 5 and std.mem.eql(u8, keypath.content, "bytes")) {
+                            return Type.ids.bytes;
                         }
                     },
-                },
-                .list => {},
-                .map => {},
-                .oneof => @panic("this is not supported because we are going to change it"),
-                .invalid => {},
+                    else => {},
+                }
+            }
+
+            const id = try self.builder.resolveSymbolAtKeyPath(self.symbol, keypath, mask) orelse return 0;
+            try self.builder.dependencies.targets.append(
+                self.builder.allocator_transient,
+                .{ .index = id, .strong = strong },
+            );
+            return self.builder.types.addType(self.builder.allocator_transient, .{ .named = id });
+        }
+    };
+
+    fn bindStruct(
+        self: *ModuleBuilder, symbol: *Symbol, x: *const ast.Struct
+    ) BuildError!void {
+        self.dependencies.recordNextSymbol();
+        const document: *const ast.Document = &self.files.items[symbol.file_index].document;
+
+        for (x.members) |member| switch (member) {
+            .embed => |y| if (try self.resolveSymbolAtKeyPath(symbol, y, .initOne(.@"struct"))) |id| {
+                try self.dependencies.targets.append(self.allocator_transient, .{ .index = id, .strong = true });
+            },
+            .field => |y| {
+                var interner: TypeInterner = .{ .symbol = symbol, .builder = self, .document = document };
+                const ref: Type.Ref = try interner.resolveType(&y.data_type, true);
+                std.log.info("ref: {any}", .{ref});
             },
         };
-        // NOTE: RESUME HERE
-        //       We would like to build a deduped hash map of types per module builder that contains
-        //       all of the types. You can index into the types and use that as a type reference.
-        //       During the binding phase, we construct the named anonymous types. Name can possibly be derived
-        //       or can be named (requires language update).
-        //       The other interned types are sort of copied as-is with some nits. ??Type is not allowed.
-        //       You also use a hash map to deupe them.
     }
 
     fn bindSymbols(self: *ModuleBuilder) BuildError!void {
@@ -615,6 +772,26 @@ const ModuleBuilder = struct {
         try self.dependencies.edges.resize(self.allocator_transient, self.symbols.items.len + 1);
         try self.dependencies.targets.resize(self.allocator_transient, self.symbols.items.len / 2);
 
+        // Insert reserved primitives.
+        try self.types.types.ensureTotalCapacity(self.allocator_transient, 128);
+        self.types.types.appendAssumeCapacity(.unknown);
+        self.types.types.appendAssumeCapacity(.{ .primitive = .string });
+        self.types.types.appendAssumeCapacity(.{ .primitive = .boolean });
+        self.types.types.appendAssumeCapacity(.{ .primitive = .bytes });
+        self.types.types.appendAssumeCapacity(.{ .primitive = .{ .integer = .{ .bits = 8, .signed = false } } });
+        self.types.types.appendAssumeCapacity(.{ .primitive = .{ .integer = .{ .bits = 16, .signed = false } } });
+        self.types.types.appendAssumeCapacity(.{ .primitive = .{ .integer = .{ .bits = 32, .signed = false } } });
+        self.types.types.appendAssumeCapacity(.{ .primitive = .{ .integer = .{ .bits = 64, .signed = false } } });
+        self.types.types.appendAssumeCapacity(.{ .primitive = .{ .integer = .{ .bits = 128, .signed = false } } });
+        self.types.types.appendAssumeCapacity(.{ .primitive = .{ .integer = .{ .bits = 8, .signed = true } } });
+        self.types.types.appendAssumeCapacity(.{ .primitive = .{ .integer = .{ .bits = 16, .signed = true } } });
+        self.types.types.appendAssumeCapacity(.{ .primitive = .{ .integer = .{ .bits = 32, .signed = true } } });
+        self.types.types.appendAssumeCapacity(.{ .primitive = .{ .integer = .{ .bits = 64, .signed = true } } });
+        self.types.types.appendAssumeCapacity(.{ .primitive = .{ .integer = .{ .bits = 128, .signed = true } } });
+        self.types.types.appendAssumeCapacity(.{ .primitive = .{ .float = .float16 } });
+        self.types.types.appendAssumeCapacity(.{ .primitive = .{ .float = .float32 } });
+        self.types.types.appendAssumeCapacity(.{ .primitive = .{ .float = .float64 } });
+
         // Prepare the import space in each file.
         try self.resolveImports();
 
@@ -622,9 +799,8 @@ const ModuleBuilder = struct {
             // TODO: allow plug-ins to load modules here, say for reading a proto file or an open API doc.
             // FIX: update this with the new dependency code.
             _ = symbol_id;
-            // self.dependencies.edges[symbol_id] = index;
             switch (symbol.decl) {
-                .struct_def => |x| try self.bindStruct(symbol, &self.files.items[symbol.file_index].document, x),
+                .struct_def => |x| try self.bindStruct(symbol, x),
                 .enum_def => {},
                 .constant_def => {},
                 .protocol_def => {},
