@@ -79,6 +79,7 @@ pub const LoadError = struct {
             actual: SymbolKind,
             acceptable: SymbolKind.Mask,
         },
+        literal_too_nested,
     };
 
     pub const Location = union(enum) {
@@ -416,11 +417,18 @@ const ModuleBuilder = struct {
         return cursor;
     }
 
+    const SymbolResolutionOpts = struct {
+        /// Only accept these kinds of symbols or else add an error and return null.
+        accepted_kinds: SymbolKind.Mask,
+        /// Accept segments after accepted symbol kinds if there are any (useful for @ref resolution).
+        accept_superfluous_segments: bool = false,
+    };
+
     fn resolveSymbolAtKeyPath(
         self: *ModuleBuilder,
         symbol: *Symbol,
         keypath: ast.KeyPath,
-        comptime accepted_kinds: SymbolKind.Mask,
+        comptime opts: SymbolResolutionOpts,
     ) Allocator.Error!?SymbolId {
         //
         // Need to resolve a keypath relative to symbol.
@@ -443,23 +451,36 @@ const ModuleBuilder = struct {
                 });
                 return null;
             }
+
+            inline fn ensureKind(
+                s: *ModuleBuilder, file: *const File, symbol_id: SymbolId, range: ast.Range
+            ) Allocator.Error!?SymbolId {
+                const target: *const Symbol = &s.symbols.items[symbol_id];
+                const actual_kind = target.decl.kind();
+                if (!opts.accepted_kinds.contains(actual_kind)) {
+                    const details: LoadError.Details = .{
+                        .unexpected_symbol = .{ .acceptable = opts.accepted_kinds, .actual = actual_kind },
+                    };
+                    return err(s, file, details, range);
+                }
+                return symbol_id;
+            }
+
+            inline fn findSymbol(s: *ModuleBuilder, items: []const SymbolId, name: []const u8) ?SymbolId {
+                for (items) |id| if (std.mem.eql(u8, s.symbols.items[id].name, name)) {
+                    return id;
+                };
+                return null;
+            }
         };
+
         const file: *File = &self.files.items[symbol.file_index];
         if (keypath.markers.len == 0) {
             // Local search only
-            for (symbol.module.symbols.items) |symbol_id| {
-                const target: *const Symbol = &self.symbols.items[symbol_id];
-                if (std.mem.eql(u8, target.name, keypath.content)) {
-                    const actual_kind = target.decl.kind();
-                    if (accepted_kinds.contains(actual_kind)) {
-                        return symbol_id;
-                    }
-                    const details: LoadError.Details = .{
-                        .unexpected_symbol = .{ .acceptable = accepted_kinds, .actual = actual_kind },
-                    };
-                    return util.err(self, file, details, keypath.range);
-                }
+            if (util.findSymbol(self, symbol.module.symbols.items, keypath.content)) |symbol_id| {
+                return util.ensureKind(self, file, symbol_id, keypath.range);
             }
+
             // No symbol matching the name is found, see if there exists an import matching the same name.
             if (file.findImport(keypath.content) != null) {
                 return util.err(self, file, .unexpected_module_as_symbol, keypath.range);
@@ -472,6 +493,11 @@ const ModuleBuilder = struct {
         var keypath_it = keypath.iterator();
         var node: *Node = blk: {
             const first_segment = keypath_it.next() orelse @panic("non-zero marker length keypath yields no segment");
+            if (comptime opts.accept_superfluous_segments) {
+                if (util.findSymbol(self, symbol.module.symbols.items, first_segment.content)) |symbol_id| {
+                    return util.ensureKind(self, file, symbol_id, first_segment.range);
+                }
+            }
             if (file.findImport(first_segment.content)) |import| {
                 break :blk import.module;
             }
@@ -481,21 +507,13 @@ const ModuleBuilder = struct {
         while (keypath_it.next()) |segment| {
             node = node.resolveModule(segment.content) orelse  {
                 // either find a symbol or return an error.
-                for (node.symbols.items) |symbol_id| {
-                    const target: *const Symbol = &self.symbols.items[symbol_id];
-                    if (std.mem.eql(u8, target.name, segment.content)) {
+                if (util.findSymbol(self, node.symbols.items, segment.content)) |symbol_id| {
+                    if (comptime !opts.accept_superfluous_segments) {
                         if (keypath_it.next()) |next_segment| {
                             return util.err(self, file, .unknown_member, next_segment.range);
                         }
-                        const actual_kind = target.decl.kind();
-                        if (accepted_kinds.contains(actual_kind)) {
-                            return symbol_id;
-                        }
-                        const details: LoadError.Details = .{
-                            .unexpected_symbol = .{ .acceptable = accepted_kinds, .actual = actual_kind },
-                        };
-                        return util.err(self, file, details, segment.range);
                     }
+                    return util.ensureKind(self, file, symbol_id, segment.range);
                 }
                 return util.err(self, file, .unknown_member, segment.range);
             };
@@ -686,9 +704,12 @@ const ModuleBuilder = struct {
         }
 
         fn resolveKeyPath(self: *TypeInterner, keypath: ast.KeyPath, strong: bool) Allocator.Error!TypeId {
-            const mask: SymbolKind.Mask = comptime .initMany(&.{ .@"struct", .@"enum" });
+            const resolution_opts: SymbolResolutionOpts = comptime .{
+                .accepted_kinds = .initMany(&.{ .@"struct", .@"enum" })
+            };
 
             // Is it a primitive/built-in types?
+            // FIX: if we have u1 or i1 we should intern them but not add dependency.
             if (keypath.markers.len == 0 and keypath.content.len > 0) {
                 // starts with i? starts with u? starts with f?
                 switch (keypath.content[0]) {
@@ -733,7 +754,8 @@ const ModuleBuilder = struct {
                 }
             }
 
-            const id = try self.builder.resolveSymbolAtKeyPath(self.symbol, keypath, mask) orelse return 0;
+            const id = try self.builder.resolveSymbolAtKeyPath(self.symbol, keypath, resolution_opts) orelse
+                return Type.ids.unknown;
             try self.builder.dependencies.targets.append(
                 self.builder.allocator_transient,
                 .{ .index = id, .strong = strong },
@@ -750,8 +772,10 @@ const ModuleBuilder = struct {
 
         symbol.members = try self.allocator_transient.alloc(Type.Ref, x.members.len);
 
+        const resolution_opts: SymbolResolutionOpts = comptime .{ .accepted_kinds = .initOne(.@"struct") };
+
         for (x.members, 0..) |member, idx| switch (member) {
-            .embed => |y| if (try self.resolveSymbolAtKeyPath(symbol, y, .initOne(.@"struct"))) |id| {
+            .embed => |y| if (try self.resolveSymbolAtKeyPath(symbol, y, resolution_opts)) |id| {
                 try self.dependencies.targets.append(self.allocator_transient, .{ .index = id, .strong = true });
             },
             .field => |y| {
@@ -761,6 +785,53 @@ const ModuleBuilder = struct {
         };
     }
 
+    fn bindConstant(
+        self: *ModuleBuilder, symbol: *Symbol, x: *const ast.Constant
+    ) BuildError!void {
+        self.dependencies.recordNextSymbol();
+
+        const resolution_opts: SymbolResolutionOpts = comptime .{
+            .accepted_kinds = .full,
+            .accept_superfluous_segments = true,
+        };
+
+        // for the constants, we really only care about the refs.
+        // iteratively scan the values and if you come across a ref.
+        // add dependency for the ref.
+        var it: ConstantRefIterator = .init(&x.value.literal);
+        while (true) {
+            const value = it.next() catch {
+                return try self.addError(.{
+                    .path = self.files.items[symbol.file_index].path,
+                    .details = .literal_too_nested,
+                    .location = .{ .position = x.value.range.start },
+                });
+            } orelse break;
+
+            if (try self.resolveSymbolAtKeyPath(symbol, value, resolution_opts)) |id| {
+                try self.dependencies.targets.append(self.allocator_transient, .{ .index = id, .strong = true });
+            }
+        }
+    }
+
+    fn bindProtocol(
+        self: *ModuleBuilder, symbol: *Symbol, x: *const ast.Protocol
+    ) BuildError!void {
+        self.dependencies.recordNextSymbol();
+
+        const resolution_opts: SymbolResolutionOpts = comptime .{ .accepted_kinds = .initOne(.@"struct") };
+
+        for (x.funcs) |*y| {
+            const args: [2]?ast.FuncArg = .{ y.input, y.output };
+            inline for (args) |z| if (z) |arg| {
+                if (try self.resolveSymbolAtKeyPath(symbol, arg.name, resolution_opts)) |id| {
+                    try self.dependencies.targets.append(self.allocator_transient, .{ .index = id, .strong = false });
+                }
+            };
+        }
+    }
+
+    // FIX: Maybe we need a binder struct as well.
     fn bindSymbols(self: *ModuleBuilder) BuildError!void {
         // In this phase, we must build the adjacency vector.
         // Let L represent the number of symbols registered.
@@ -771,7 +842,7 @@ const ModuleBuilder = struct {
         // frequently.
         // TODO: Maybe we should be a bit more eager in case we have minted types?
         try self.dependencies.edges.resize(self.allocator_transient, self.symbols.items.len + 1);
-        try self.dependencies.targets.resize(self.allocator_transient, self.symbols.items.len / 2);
+        try self.dependencies.targets.ensureTotalCapacity(self.allocator_transient, self.symbols.items.len / 2);
 
         // Insert reserved primitives.
         try self.types.map.ensureTotalCapacity(self.allocator_transient, 128);
@@ -802,9 +873,25 @@ const ModuleBuilder = struct {
             _ = symbol_id;
             switch (symbol.decl) {
                 .struct_def => |x| try self.bindStruct(symbol, x),
-                .enum_def => {},
-                .constant_def => {},
-                .protocol_def => {},
+                .enum_def => self.dependencies.recordNextSymbol(),
+                .constant_def => |x| try self.bindConstant(symbol, x),
+                .protocol_def => |x| try self.bindProtocol(symbol, x),
+            }
+        }
+        self.dependencies.recordNextSymbol();
+
+        for (self.symbols.items, 0..) |symbol, idx| {
+            const idx_start = self.dependencies.edges.items[idx];
+            const idx_end = self.dependencies.edges.items[idx+1];
+            const deps = self.dependencies.targets.items[idx_start..idx_end];
+            if (deps.len > 0) {
+                std.log.info("symbol {s} depends on:", .{symbol.name});
+                for (deps) |dep| {
+                    const item = &self.symbols.items[dep.index];
+                    std.log.info("       {any} {s}", .{dep, item.name});
+                }
+            } else {
+                std.log.info("symbol {s} has no dependency", .{symbol.name});
             }
         }
     }
@@ -878,6 +965,83 @@ const ModuleBuilder = struct {
     }
 };
 
+const ConstantRefIterator = struct {
+    const Frame = struct {
+        value: *const ast.LiteralValue,
+        index: u16,
+
+        fn init(value: *const ast.LiteralValue) Frame {
+            return .{ .value = value, .index = 0 };
+        }
+    };
+    const MaxDepth = 32;
+
+    frames: [MaxDepth]Frame = undefined,
+    len: usize,
+
+    fn init(value: *const ast.LiteralValue) ConstantRefIterator {
+        var it: ConstantRefIterator = .{ .len = 1, };
+        it.frames[0] = .init(value);
+        return it;
+    }
+
+    inline fn popAssumeSafe(self: *ConstantRefIterator) void {
+        self.len -= 1;
+    }
+
+    inline fn push(self: *ConstantRefIterator, frame: Frame) error{TooNested}!void {
+        if (self.len == MaxDepth) {
+            return error.TooNested;
+        }
+        self.frames[self.len] = frame;
+        self.len += 1;
+    }
+
+    fn next(self: *ConstantRefIterator) error{TooNested}!?ast.KeyPath {
+        while (self.len != 0) {
+            const frame: *Frame = &self.frames[self.len - 1];
+            switch (frame.value.*) {
+                .array => |x| while (frame.index < x.len) {
+                    defer frame.index += 1;
+                    const value: *const ast.LiteralValue = &x[frame.index].literal;
+                    switch (value.*) {
+                        .array, .object => {
+                            try self.push(.init(value));
+                            break;
+                        },
+                        .ref => |y| return y,
+                        else => {}
+                    }
+                } else self.popAssumeSafe(),
+                .object => |x| while (frame.index < x.len) {
+                    defer frame.index += 1;
+                    const pair: *const ast.Pair = &x[frame.index];
+
+                    if (pair.key == .ref) {
+                        try self.push(.init(&pair.value.literal));
+                        return pair.key.ref;
+                    }
+
+                    switch (pair.value.literal) {
+                        .array, .object => {
+                            try self.push(.init(&pair.value.literal));
+                            break;
+                        },
+                        .ref => |y| return y,
+                        else => {}
+                    }
+                } else self.popAssumeSafe(),
+                .ref => |x| {
+                    self.popAssumeSafe();
+                    return x;
+                },
+                else => self.popAssumeSafe(),
+            }
+        }
+        return null;
+    }
+};
+
 pub fn build(allocator: Allocator, io: std.Io, opts: BuildOpts) BuildError!BuildResult {
     // TODO : Figure out the allocators here, do we use transient? do we use arena? page allocator?
     //        How do we deinit?
@@ -888,4 +1052,80 @@ pub fn build(allocator: Allocator, io: std.Io, opts: BuildOpts) BuildError!Build
     try loader.start();
 
     return BuildResult{ .errors = loader.errors.items };
+}
+
+test "Constant Ref Iterator" {
+    const t = std.testing;
+
+    const value_int: ast.LiteralValue = .{ .number = 21 };
+    const value_string: ast.LiteralValue = .{ .string = "pragma is pancake" };
+    const value_ref: ast.LiteralValue = .{ .ref = .init("keypath", .zero) };
+
+    {
+        var it: ConstantRefIterator = .init(&value_int);
+        try t.expectEqual(null, it.next());
+    }
+
+    {
+        const value_array: ast.LiteralValue = .{
+            .array = &.{
+                .{ .literal = value_int, .range = .zero },
+                .{ .literal = value_string, .range = .zero },
+            },
+        };
+        var it: ConstantRefIterator = .init(&value_array);
+        try t.expectEqual(null, it.next());
+    }
+
+    const value_array: ast.LiteralValue = .{
+        .array = &.{
+            .{ .literal = value_int, .range = .zero },
+            .{ .literal = value_string, .range = .zero },
+            .{ .literal = value_ref, .range = .zero },
+        },
+    };
+
+    {
+        var it: ConstantRefIterator = .init(&value_array);
+        try t.expectEqual(value_ref.ref, it.next());
+        try t.expectEqual(null, it.next());
+    }
+
+    const key_ref2: ast.LiteralValue = .{ .ref = .init("key2", .zero) };
+    const key_ref4: ast.LiteralValue = .{ .ref = .init("key4", .zero) };
+    const value_object: ast.LiteralValue = .{
+        .object = &.{
+            .{ .key = .{ .string = "key1" }, .value = .{ .literal = value_int, .range = .zero } },
+            .{ .key = .{ .ref = key_ref2.ref }, .value = .{ .literal = value_string, .range = .zero } },
+            .{ .key = .{ .string = "key3" }, .value = .{ .literal = value_ref, .range = .zero } },
+            .{ .key = .{ .ref = key_ref4.ref }, .value = .{ .literal = value_ref, .range = .zero } },
+        },
+    };
+
+    {
+        var it: ConstantRefIterator = .init(&value_object);
+        try t.expectEqual(key_ref2.ref, it.next());
+        try t.expectEqual(value_ref.ref, it.next());
+        try t.expectEqual(key_ref4.ref, it.next());
+        try t.expectEqual(value_ref.ref, it.next());
+        try t.expectEqual(null, it.next());
+    }
+
+    {
+        const key_ref_arr: ast.LiteralValue = .{ .ref = .init("key_arr", .zero) };
+        const value_object2: ast.LiteralValue = .{
+            .object = &.{
+                .{ .key = .{ .string = "key1" }, .value = .{ .literal = value_array, .range = .zero } },
+                .{ .key = .{ .ref = key_ref_arr.ref }, .value = .{ .literal = value_object, .range = .zero } },
+            },
+        };
+        var it: ConstantRefIterator = .init(&value_object2);
+        try t.expectEqual(value_ref.ref, it.next());
+        try t.expectEqual(key_ref_arr.ref, it.next());
+        try t.expectEqual(key_ref2.ref, it.next());
+        try t.expectEqual(value_ref.ref, it.next());
+        try t.expectEqual(key_ref4.ref, it.next());
+        try t.expectEqual(value_ref.ref, it.next());
+        try t.expectEqual(null, it.next());
+    }
 }
