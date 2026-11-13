@@ -126,12 +126,12 @@ const ModuleBuilder = struct {
 
         const Dependency = packed struct (u32) { strong: bool, index: SymbolId };
 
-        edges: std.ArrayList(u32) = .empty,
+        symbols: std.ArrayList(u32) = .empty,
         targets: std.ArrayList(Dependency) = .empty,
         index: usize = 0,
 
         fn recordNextSymbol(self: *SymbolDependencies) void {
-            self.edges.items[self.index] = @intCast(self.targets.items.len);
+            self.symbols.items[self.index] = @intCast(self.targets.items.len);
             self.index += 1;
         }
     };
@@ -841,7 +841,7 @@ const ModuleBuilder = struct {
         // adjacency data vector to ensure we don't allocate too
         // frequently.
         // TODO: Maybe we should be a bit more eager in case we have minted types?
-        try self.dependencies.edges.resize(self.allocator_transient, self.symbols.items.len + 1);
+        try self.dependencies.symbols.resize(self.allocator_transient, self.symbols.items.len + 1);
         try self.dependencies.targets.ensureTotalCapacity(self.allocator_transient, self.symbols.items.len / 2);
 
         // Insert reserved primitives.
@@ -880,9 +880,10 @@ const ModuleBuilder = struct {
         }
         self.dependencies.recordNextSymbol();
 
+        // FIX: Remove debug notes.
         for (self.symbols.items, 0..) |symbol, idx| {
-            const idx_start = self.dependencies.edges.items[idx];
-            const idx_end = self.dependencies.edges.items[idx+1];
+            const idx_start = self.dependencies.symbols.items[idx];
+            const idx_end = self.dependencies.symbols.items[idx+1];
             const deps = self.dependencies.targets.items[idx_start..idx_end];
             if (deps.len > 0) {
                 std.log.info("symbol {s} depends on:", .{symbol.name});
@@ -896,6 +897,14 @@ const ModuleBuilder = struct {
         }
     }
 
+    fn sortSymbols(self: *ModuleBuilder) Allocator.Error!void {
+        //
+        // In this step, we want to dedup the dependencies and use the Tarjan algorithm to find
+        // strongly connected symbols. Validate that illegal symbols cycles are not formed.
+        //
+        _ = self;
+    }
+
     fn start(self: *ModuleBuilder) BuildError!void {
         // Phase 1: Load all of the files, insert all symbols into the symbol registry.
         //          Prepare all of the modules and register them in the module trie.
@@ -906,6 +915,12 @@ const ModuleBuilder = struct {
         // Phase 2: Bind all of the symbols and hold add strong and weak references between types.
         //          Every symbol gets an adjacency vector where A -> B means A depends on B.
         try self.bindSymbols();
+
+        // Phase 3: Sort all of the symbols in order of their processing and ensure no
+        //          illegal cycles exist. This order determines what symbols should get
+        //          processed first in order to ensure every referenced symbol is already
+        //          available.
+        try self.sortSymbols();
     }
 
     // Add a file in the module trie.
