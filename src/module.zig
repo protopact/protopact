@@ -157,7 +157,7 @@ const ModuleBuilder = struct {
             const float64: TypeId = 16;
         };
 
-        const Ref = packed struct(u32) { id: TypeId, nullable: bool, };
+        const Ref = packed struct(u32) { id: TypeId, nullable: bool };
         const Integer = struct { bits: u8, signed: bool };
         const Float = enum { float16, float32, float64 };
         const Primitive = union(enum) {
@@ -879,6 +879,48 @@ const ModuleBuilder = struct {
             }
         }
         self.dependencies.recordNextSymbol();
+    }
+
+    fn sortSymbols(self: *ModuleBuilder) Allocator.Error!void {
+        //
+        // In this step, we want to dedup the dependencies and use the Tarjan algorithm to find
+        // strongly connected symbols. Validate that illegal symbols cycles are not formed.
+        //
+        var index_write: u32 = 0;
+        for (0..self.dependencies.symbols.items.len-1) |idx| {
+            const index_start = self.dependencies.symbols.items[idx];
+            const index_end = self.dependencies.symbols.items[idx+1];
+            const dependencies = self.dependencies.targets.items[index_start..index_end];
+
+            if (dependencies.len == 0) {
+                self.dependencies.symbols.items[idx] = index_write;
+                continue;
+            }
+
+            const lessThanFn = comptime struct {
+                pub fn inner(_: void, a: SymbolDependencies.Dependency, b: SymbolDependencies.Dependency) bool {
+                    return @backingInt(a) > @backingInt(b);
+                }
+            }.inner;
+            
+            std.sort.heap(SymbolDependencies.Dependency, dependencies, {}, lessThanFn);
+
+            // Now remove duplicates!
+            self.dependencies.symbols.items[idx] = index_write;
+            var last_value: SymbolDependencies.Dependency = dependencies[0];
+            self.dependencies.targets.items[index_write] = dependencies[0];
+            index_write += 1;
+            for (1..dependencies.len) |x| {
+                if( dependencies[x].index == last_value.index)
+                    continue;
+                last_value = dependencies[x];
+                self.dependencies.targets.items[index_write] = dependencies[x];
+                index_write += 1;
+            }
+        }
+        self.dependencies.symbols.items[self.dependencies.symbols.items.len-1] = index_write;
+
+        // Tarjan
 
         // FIX: Remove debug notes.
         for (self.symbols.items, 0..) |symbol, idx| {
@@ -895,14 +937,6 @@ const ModuleBuilder = struct {
                 std.log.info("symbol {s} has no dependency", .{symbol.name});
             }
         }
-    }
-
-    fn sortSymbols(self: *ModuleBuilder) Allocator.Error!void {
-        //
-        // In this step, we want to dedup the dependencies and use the Tarjan algorithm to find
-        // strongly connected symbols. Validate that illegal symbols cycles are not formed.
-        //
-        _ = self;
     }
 
     fn start(self: *ModuleBuilder) BuildError!void {
