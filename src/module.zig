@@ -124,7 +124,15 @@ const ModuleBuilder = struct {
         // Dependency adjacency vector for symbol id S is targets[edges[S]..edges[S+1]]
         // the high 31 bits represent the actual index, the least significant bit represents weakness.
 
+        // FIX: We might need to include location info and to update field layout, so include field index!
+        //      As well. Since @ref counts as a dependency as well, member should be an optional field.
         const Dependency = packed struct (u32) { strong: bool, index: SymbolId };
+
+        const Compare = struct {
+            pub fn inner(_: void, a: SymbolDependencies.Dependency, b: SymbolDependencies.Dependency) bool {
+                return @backingInt(a) > @backingInt(b);
+            }
+        };
 
         symbols: std.ArrayList(u32) = .empty,
         targets: std.ArrayList(Dependency) = .empty,
@@ -132,7 +140,25 @@ const ModuleBuilder = struct {
 
         fn recordNextSymbol(self: *SymbolDependencies) void {
             self.symbols.items[self.index] = @intCast(self.targets.items.len);
+            // sort the dependencies written for the previous symbol.
+            if (self.index != 0) {
+                const index_start = self.symbols.items[self.index-1];
+                const index_end = self.symbols.items[self.index];
+                const deps = self.targets.items[index_start..index_end];
+                std.sort.heap(SymbolDependencies.Dependency, deps, {}, Compare.inner);
+            }
             self.index += 1;
+        }
+
+        fn symbolCount(self: *const SymbolDependencies) u32 {
+            return @intCast(self.symbols.items.len - 1);
+        }
+
+        fn getDependencies(self: *const SymbolDependencies, symbol_id: SymbolId) []const Dependency {
+            std.debug.assert(symbol_id < self.symbolCount());
+            const index_start = self.symbols.items[@intCast(symbol_id)];
+            const index_end = self.symbols.items[@intCast(symbol_id + 1)];
+            return self.targets.items[index_start..index_end];
         }
     };
 
@@ -269,7 +295,7 @@ const ModuleBuilder = struct {
         module: *Node,
         file_index: u32,
         decl: Decl,
-        members: []Type.Ref = &.{},
+        members: []Type.Ref = &.{}, // FIX: We might need to encode field layout to this as well.
     };
 
     const SymbolKey = struct {
@@ -767,7 +793,6 @@ const ModuleBuilder = struct {
     fn bindStruct(
         self: *ModuleBuilder, symbol: *Symbol, x: *const ast.Struct
     ) BuildError!void {
-        self.dependencies.recordNextSymbol();
         const document: *const ast.Document = &self.files.items[symbol.file_index].document;
 
         symbol.members = try self.allocator_transient.alloc(Type.Ref, x.members.len);
@@ -788,8 +813,6 @@ const ModuleBuilder = struct {
     fn bindConstant(
         self: *ModuleBuilder, symbol: *Symbol, x: *const ast.Constant
     ) BuildError!void {
-        self.dependencies.recordNextSymbol();
-
         const resolution_opts: SymbolResolutionOpts = comptime .{
             .accepted_kinds = .full,
             .accept_superfluous_segments = true,
@@ -817,8 +840,6 @@ const ModuleBuilder = struct {
     fn bindProtocol(
         self: *ModuleBuilder, symbol: *Symbol, x: *const ast.Protocol
     ) BuildError!void {
-        self.dependencies.recordNextSymbol();
-
         const resolution_opts: SymbolResolutionOpts = comptime .{ .accepted_kinds = .initOne(.@"struct") };
 
         for (x.funcs) |*y| {
@@ -867,13 +888,13 @@ const ModuleBuilder = struct {
         // Prepare the import space in each file.
         try self.resolveImports();
 
-        for (self.symbols.items, 0..) |*symbol, symbol_id| {
+        for (self.symbols.items) |*symbol| {
             // TODO: allow plug-ins to load modules here, say for reading a proto file or an open API doc.
             // FIX: update this with the new dependency code.
-            _ = symbol_id;
+            self.dependencies.recordNextSymbol();
             switch (symbol.decl) {
                 .struct_def => |x| try self.bindStruct(symbol, x),
-                .enum_def => self.dependencies.recordNextSymbol(),
+                .enum_def => {},
                 .constant_def => |x| try self.bindConstant(symbol, x),
                 .protocol_def => |x| try self.bindProtocol(symbol, x),
             }
@@ -881,60 +902,199 @@ const ModuleBuilder = struct {
         self.dependencies.recordNextSymbol();
     }
 
-    fn sortSymbols(self: *ModuleBuilder) Allocator.Error!void {
-        //
-        // In this step, we want to dedup the dependencies and use the Tarjan algorithm to find
-        // strongly connected symbols. Validate that illegal symbols cycles are not formed.
-        //
-        var index_write: u32 = 0;
-        for (0..self.dependencies.symbols.items.len-1) |idx| {
-            const index_start = self.dependencies.symbols.items[idx];
-            const index_end = self.dependencies.symbols.items[idx+1];
-            const dependencies = self.dependencies.targets.items[index_start..index_end];
+    ///
+    /// Iterates all symbols by sub graphs where in each sub graph, every node depends (strongly or weakly)
+    /// on every other symbol. In other words, this returns a dependency cycle. Since this includes weak
+    /// dependencies as well, the cycle may or may not be legal.
+    ///
+    const SymbolCycleIterator = struct {
+        const Index = u32;
+        const State = struct {
+            on_stack: bool,
+            low_value: Index,
+            discovery_index: ?Index,
+        };
+        const Frame = struct {
+            // symbol id that needs to get looked at.
+            symbol_id: SymbolId,
 
-            if (dependencies.len == 0) {
-                self.dependencies.symbols.items[idx] = index_write;
-                continue;
+            // remaining list of dependencies.
+            dependencies: []const SymbolDependencies.Dependency,
+        };
+
+        dependencies: *const SymbolDependencies,
+        states: []State,
+        stack: std.ArrayList(SymbolId),
+        scc_of: []Index, // scc for any given symbol by id.
+        next_index: Index = 0,
+        frames: std.ArrayList(Frame),
+        current_symbol_id: SymbolId = 0,
+        current_scc_id: Index = 0,
+        members: std.ArrayList(SymbolId) = .empty,
+
+        fn init(allocator: Allocator, dependencies: *const SymbolDependencies) Allocator.Error!SymbolCycleIterator {
+            const states = try allocator.alloc(State, dependencies.symbols.items.len-1); // FIX: good doc here.
+            @memset(states, std.mem.zeroes(State));
+            
+            return .{
+                .dependencies = dependencies,
+                .states = states,
+                .stack = try .initCapacity(allocator, dependencies.symbols.items.len),
+                .scc_of = try allocator.alloc(u32, dependencies.symbols.items.len-1), // FIX: good doc here.
+                .frames = try .initCapacity(allocator, 64),
+                .members = try .initCapacity(allocator, 8),
+            };
+        }
+
+        fn deinit(self: *SymbolCycleIterator, allocator: Allocator) void {
+            self.stack.deinit(allocator);
+            self.frames.deinit(allocator);
+            allocator.free(self.states);
+            allocator.free(self.scc_of);
+        }
+
+        fn pushFrame(self: *SymbolCycleIterator, allocator: Allocator, symbol_id: SymbolId) Allocator.Error!void {
+            const next_frame = try self.frames.addOne(allocator);
+            next_frame.symbol_id = symbol_id;
+            next_frame.dependencies = self.dependencies.getDependencies(symbol_id);
+
+            const state: *State = &self.states[symbol_id];
+            state.discovery_index = self.next_index;
+            state.low_value = self.next_index;
+            state.on_stack = true;
+            self.next_index += 1;
+            self.stack.appendAssumeCapacity(symbol_id);
+        }
+
+        fn handleFrame(self: *SymbolCycleIterator, allocator: Allocator, frame: *Frame) Allocator.Error!bool {
+            // process the frame!
+            const state: *State = &self.states[frame.symbol_id];
+            
+            while (frame.dependencies.len != 0) {
+                // process
+                const symbol_id_dep: SymbolId = frame.dependencies[0].index;
+
+                // Find the next dependency.
+                var skip: usize = 1;
+                while (skip < frame.dependencies.len and frame.dependencies[skip].index == symbol_id_dep) {
+                    skip += 1;
+                }
+                frame.dependencies = frame.dependencies[skip..];
+
+                const state_dep: *State = &self.states[symbol_id_dep];
+                if (state_dep.discovery_index) |discovery_index| {
+                    if (state_dep.on_stack) {
+                        state.low_value = @min(state.low_value, discovery_index);
+                    }
+                } else {
+                    try self.pushFrame(allocator, symbol_id_dep);
+                    return false;
+                }
             }
 
-            const lessThanFn = comptime struct {
-                pub fn inner(_: void, a: SymbolDependencies.Dependency, b: SymbolDependencies.Dependency) bool {
-                    return @backingInt(a) > @backingInt(b);
-                }
-            }.inner;
-            
-            std.sort.heap(SymbolDependencies.Dependency, dependencies, {}, lessThanFn);
+            const frame_symbol_id: SymbolId = frame.symbol_id;
+            _ = self.frames.pop();
+            if (self.frames.lastPtr()) |parent_frame| {
+                const parent_state: *State = &self.states[parent_frame.symbol_id];
+                parent_state.low_value = @min(parent_state.low_value, state.low_value);
+            }
 
-            // Now remove duplicates!
-            self.dependencies.symbols.items[idx] = index_write;
-            var last_value: SymbolDependencies.Dependency = dependencies[0];
-            self.dependencies.targets.items[index_write] = dependencies[0];
-            index_write += 1;
-            for (1..dependencies.len) |x| {
-                if( dependencies[x].index == last_value.index)
-                    continue;
-                last_value = dependencies[x];
-                self.dependencies.targets.items[index_write] = dependencies[x];
-                index_write += 1;
+            // Perhaps check if there is a parent frame and if there is, update its low value!
+            if (state.low_value == state.discovery_index) {
+                while (true) {
+                    const front: SymbolId = self.stack.pop() orelse @panic("Popped every element without reaching root");
+                    self.states[front].on_stack = false;
+
+                    try self.members.append(allocator, front);
+                    self.scc_of[front] = self.current_scc_id;
+
+                    if (front == frame_symbol_id)
+                        return true;
+                }
+            }
+
+            return false;
+        }
+
+        /// Returns the next cycle if any is available.
+        fn next(self: *SymbolCycleIterator, allocator: Allocator) Allocator.Error!?[]const SymbolId {
+            self.members.items.len = 0;
+            while (true) {
+                // First drain the frames!
+                while (self.frames.lastPtr()) |frame| {
+                    if (try self.handleFrame(allocator, frame)) {
+                        self.current_scc_id += 1;
+                        return self.members.items;
+                    }
+                }
+
+                for (self.current_symbol_id..self.dependencies.symbolCount()) |idx| {
+                    if (self.states[idx].discovery_index != null)
+                        continue;
+                    
+                    try self.pushFrame(allocator, @intCast(idx));
+                    self.current_symbol_id = @intCast(idx + 1);
+                    break;
+                } else return null;
             }
         }
-        self.dependencies.symbols.items[self.dependencies.symbols.items.len-1] = index_write;
+    };
 
-        // Tarjan
+    // TODO : Use a scratch buffer to avoid memory allocations and use a fixed buffer and THEN copy what is needed.
 
-        // FIX: Remove debug notes.
-        for (self.symbols.items, 0..) |symbol, idx| {
-            const idx_start = self.dependencies.symbols.items[idx];
-            const idx_end = self.dependencies.symbols.items[idx+1];
-            const deps = self.dependencies.targets.items[idx_start..idx_end];
-            if (deps.len > 0) {
-                std.log.info("symbol {s} depends on:", .{symbol.name});
+    fn sortSymbols(self: *ModuleBuilder) Allocator.Error!void {
+        //
+        // In this step, we want to find the correct order to resolve dependencies so that
+        // each symbol has all of its strong dependencies resolved aside from illegal cyclic
+        // dependencies (made of only strong links such as embeds).
+        //
+        // To do this, use an iterative tarjan iterator that finds sub-graphs of dependencies
+        // in topological order and then within each subgraph, use a small recursive depth-first
+        // search to start from the leaves.
+        //
+
+        var tarjan: SymbolCycleIterator = try .init(self.allocator_transient, &self.dependencies);
+
+        const processCycle = struct {
+            fn inner(builder: *ModuleBuilder, cycle: []const SymbolId, visited: []u16, index: u16, gen: u16) void {
+                const symbol_id: SymbolId = cycle[index];
+                const deps = builder.dependencies.getDependencies(symbol_id);
+                visited[index] = gen;
                 for (deps) |dep| {
-                    const item = &self.symbols.items[dep.index];
-                    std.log.info("       {any} {s}", .{dep, item.name});
+                    const index_next = std.mem.findScalar(SymbolId, cycle, dep.index) orelse continue;
+                    if (!dep.strong) {
+                        std.log.info("update {} to indirect", .{dep.index});
+                        continue;
+                    }
+                    const value = visited[index_next];
+                    if (value == gen) {
+                        std.log.info("< CYCLE DETECTED >", .{});
+                        continue;
+                    } else if (value == 0) {
+                        inner(builder, cycle, visited, @intCast(index_next), gen);
+                    }
                 }
-            } else {
-                std.log.info("symbol {s} has no dependency", .{symbol.name});
+                std.log.info("now: {}", .{symbol_id});
+            }
+        }.inner;
+
+        var visited: []u16 = try self.allocator_transient.alloc(u16, 64);
+        defer self.allocator_transient.free(visited);
+
+        while (try tarjan.next(self.allocator_transient)) |symbols| {
+            if (visited.len < symbols.len) {
+                visited = try self.allocator_transient.realloc(visited, symbols.len);
+            }
+            @memset(visited, 0);
+
+            if (symbols.len >= std.math.maxInt(u16)) {
+                // FIX: Create an error for this and stop the world because we can't really process this.
+            }
+
+            for (0..symbols.len) |index| {
+                if (visited[index] == 0) {
+                    processCycle(self, symbols, visited, @intCast(index), @intCast(index+1));
+                }
             }
         }
     }
