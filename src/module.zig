@@ -56,6 +56,12 @@ pub const SymbolKind = enum(u8) {
 
 pub const LoadError = struct {
     pub const Details = union(enum) {
+        pub const Dependency = struct {
+            name: []const u8,
+            path: []const u8,
+            range: ast.Range,
+        };
+
         invalid_utf8,
         parse_error: struct {
             message: []const u8,
@@ -80,6 +86,9 @@ pub const LoadError = struct {
             acceptable: SymbolKind.Mask,
         },
         literal_too_nested,
+        cyclic_dependency: struct {
+            symbols: []const Dependency
+        },
     };
 
     pub const Location = union(enum) {
@@ -121,12 +130,26 @@ const ModuleBuilder = struct {
 
     const SymbolDependencies = struct {
 
+        //
         // Dependency adjacency vector for symbol id S is targets[edges[S]..edges[S+1]]
-        // the high 31 bits represent the actual index, the least significant bit represents weakness.
+        // If the dependency is a member, index_member_source points to the index from the
+        // referrer's members.
+        //
 
-        // FIX: We might need to include location info and to update field layout, so include field index!
-        //      As well. Since @ref counts as a dependency as well, member should be an optional field.
-        const Dependency = packed struct (u32) { strong: bool, index: SymbolId };
+        const MemberIndex = enum(u16) {
+            none = std.math.maxInt(u16),
+            _,
+
+            fn unwrap(self: MemberIndex) ?u16 {
+                return if (self == .none) null else @intFromEnum(self);
+            }
+        };
+
+        const Dependency = packed struct (u48) {
+            index_member_source: MemberIndex,
+            strong: bool,
+            symbol_id: SymbolId,
+        };
 
         const Compare = struct {
             pub fn inner(_: void, a: SymbolDependencies.Dependency, b: SymbolDependencies.Dependency) bool {
@@ -272,7 +295,7 @@ const ModuleBuilder = struct {
             protocol_def: *const ast.Protocol,
             constant_def: *const ast.Constant,
 
-            fn rangeOfName(self: *const Decl) ?ast.Range {
+            fn rangeOfName(self: *const Decl) ast.Range {
                 return switch (self.*) {
                     .struct_def => |v| v.name.range,
                     .enum_def => |v| v.name.range, 
@@ -291,11 +314,22 @@ const ModuleBuilder = struct {
             }
         };
 
+        const FieldLayout = enum {
+            skip,
+            inlined,
+            indirect,
+        };
+
+        const Member = struct {
+            ref: Type.Ref,
+            layout: FieldLayout,
+        };
+
         name: []const u8,
         module: *Node,
         file_index: u32,
         decl: Decl,
-        members: []Type.Ref = &.{}, // FIX: We might need to encode field layout to this as well.
+        members: []Member = &.{},
     };
 
     const SymbolKey = struct {
@@ -392,10 +426,10 @@ const ModuleBuilder = struct {
                     .duplicated_symbol = .{
                         .name = name,
                         .path = existing_file.path,
-                        .range = existing_symbol.decl.rangeOfName() orelse @panic("unexpected symbol"),
+                        .range = existing_symbol.decl.rangeOfName(),
                     },
                 },
-                .location = .{ .range = decl.rangeOfName() orelse @panic("unexpected symbol") }
+                .location = .{ .range = decl.rangeOfName() }
             };
             try self.addError(load_error);
 
@@ -690,6 +724,7 @@ const ModuleBuilder = struct {
         builder: *ModuleBuilder,
         document: *const ast.Document,
         symbol: *Symbol,
+        index_member: SymbolDependencies.MemberIndex,
 
         fn resolveType(
             self: *TypeInterner, field_type: *const ast.Field.RangedType, strong: bool
@@ -784,7 +819,7 @@ const ModuleBuilder = struct {
                 return Type.ids.unknown;
             try self.builder.dependencies.targets.append(
                 self.builder.allocator_transient,
-                .{ .index = id, .strong = strong },
+                .{ .symbol_id = id, .strong = strong, .index_member_source = self.index_member },
             );
             return self.builder.types.addType(self.builder.allocator_transient, .{ .named = id });
         }
@@ -795,17 +830,33 @@ const ModuleBuilder = struct {
     ) BuildError!void {
         const document: *const ast.Document = &self.files.items[symbol.file_index].document;
 
-        symbol.members = try self.allocator_transient.alloc(Type.Ref, x.members.len);
+        if (x.members.len >= std.math.maxInt(u16)) {
+            // FIX: write an error here and give up!
+            return;
+        }
+
+        symbol.members = try self.allocator_transient.alloc(Symbol.Member, x.members.len);
 
         const resolution_opts: SymbolResolutionOpts = comptime .{ .accepted_kinds = .initOne(.@"struct") };
 
         for (x.members, 0..) |member, idx| switch (member) {
             .embed => |y| if (try self.resolveSymbolAtKeyPath(symbol, y, resolution_opts)) |id| {
-                try self.dependencies.targets.append(self.allocator_transient, .{ .index = id, .strong = true });
+                try self.dependencies.targets.append(
+                    self.allocator_transient,
+                    .{ .symbol_id = id, .strong = true, .index_member_source = @fromBackingInt(@intCast(idx)) }
+                );
             },
             .field => |y| {
-                var interner: TypeInterner = .{ .symbol = symbol, .builder = self, .document = document };
-                symbol.members[idx] = try interner.resolveType(&y.data_type, true);
+                var interner: TypeInterner = .{
+                    .symbol = symbol,
+                    .builder = self,
+                    .document = document,
+                    .index_member = @fromBackingInt(@intCast(idx)),
+                };
+                symbol.members[idx] = .{
+                    .ref = try interner.resolveType(&y.data_type, true),
+                    .layout = .inlined
+                };
             },
         };
     }
@@ -832,7 +883,10 @@ const ModuleBuilder = struct {
             } orelse break;
 
             if (try self.resolveSymbolAtKeyPath(symbol, value, resolution_opts)) |id| {
-                try self.dependencies.targets.append(self.allocator_transient, .{ .index = id, .strong = true });
+                try self.dependencies.targets.append(
+                    self.allocator_transient,
+                    .{ .symbol_id = id, .strong = true, .index_member_source = .none },
+                );
             }
         }
     }
@@ -846,7 +900,10 @@ const ModuleBuilder = struct {
             const args: [2]?ast.FuncArg = .{ y.input, y.output };
             inline for (args) |z| if (z) |arg| {
                 if (try self.resolveSymbolAtKeyPath(symbol, arg.name, resolution_opts)) |id| {
-                    try self.dependencies.targets.append(self.allocator_transient, .{ .index = id, .strong = false });
+                    try self.dependencies.targets.append(
+                        self.allocator_transient,
+                        .{ .symbol_id = id, .strong = false, .index_member_source = .none },
+                    );
                 }
             };
         }
@@ -972,11 +1029,11 @@ const ModuleBuilder = struct {
             
             while (frame.dependencies.len != 0) {
                 // process
-                const symbol_id_dep: SymbolId = frame.dependencies[0].index;
+                const symbol_id_dep: SymbolId = frame.dependencies[0].symbol_id;
 
                 // Find the next dependency.
                 var skip: usize = 1;
-                while (skip < frame.dependencies.len and frame.dependencies[skip].index == symbol_id_dep) {
+                while (skip < frame.dependencies.len and frame.dependencies[skip].symbol_id == symbol_id_dep) {
                     skip += 1;
                 }
                 frame.dependencies = frame.dependencies[skip..];
@@ -1053,47 +1110,110 @@ const ModuleBuilder = struct {
         // search to start from the leaves.
         //
 
-        var tarjan: SymbolCycleIterator = try .init(self.allocator_transient, &self.dependencies);
+        const Context = struct {
+            builder: *ModuleBuilder,
+            cycle: []const SymbolId,
+            visited: []u16,
+            stack: std.ArrayList(u16),
 
-        const processCycle = struct {
-            fn inner(builder: *ModuleBuilder, cycle: []const SymbolId, visited: []u16, index: u16, gen: u16) void {
-                const symbol_id: SymbolId = cycle[index];
-                const deps = builder.dependencies.getDependencies(symbol_id);
-                visited[index] = gen;
+            fn addCycleError(it: *@This(), symbol_id: SymbolId, dep: *const SymbolDependencies.Dependency) Allocator.Error!void {
+                const symbol: *const Symbol = &it.builder.symbols.items[symbol_id];
+                const file: *const File = &it.builder.files.items[symbol.file_index];
+                if (dep.index_member_source.unwrap()) |index_member| {
+                    it.builder.symbols.items[symbol_id].members[index_member].layout = .skip;
+                } else {
+                    // FIX: for the constants, we need to mark the entire symbol as not redemable.
+                }
+                const errors = try it.builder.allocator_output.alloc(
+                    LoadError.Details.Dependency,
+                    it.stack.items.len,
+                );
+                for (it.stack.items, 0..) |stack_index, error_index| {
+                    const id: SymbolId = it.cycle[stack_index];
+                    const dep_symbol: *const Symbol = &it.builder.symbols.items[id];
+                    const dep_file: *const File = &it.builder.files.items[dep_symbol.file_index];
+                    const range: ast.Range = blk: {
+                        if (dep.index_member_source.unwrap()) |member_index| {
+                            switch (symbol.decl) {
+                                .struct_def => |def| switch (def.members[member_index]) {
+                                    .embed => |keypath| break :blk keypath.range,
+                                    .field => |field| break :blk field.range,
+                                },
+                                else => @panic("received member index on an unsupported type"),
+                            }
+                        } else break :blk symbol.decl.rangeOfName();
+                    };
+                    errors[error_index] = .{
+                        .name = dep_symbol.name,
+                        .range = range,
+                        .path = dep_file.path,
+                    };
+                }
+                try it.builder.addError(.{
+                    .path = file.path,
+                    .details = .{ .cyclic_dependency = .{ .symbols = errors } },
+                    .location = null,
+                });
+            }
+
+            fn visit(it: *@This(), index: u16, gen: u16) Allocator.Error!void {
+                it.stack.appendAssumeCapacity(index);
+                defer it.stack.items.len -= 1;
+
+                const symbol_id: SymbolId = it.cycle[index];
+                const deps = it.builder.dependencies.getDependencies(symbol_id);
+                it.visited[index] = gen;
                 for (deps) |dep| {
-                    const index_next = std.mem.findScalar(SymbolId, cycle, dep.index) orelse continue;
+                    const index_next = std.mem.findScalar(SymbolId, it.cycle, dep.symbol_id) orelse continue;
                     if (!dep.strong) {
-                        std.log.info("update {} to indirect", .{dep.index});
+                        if (dep.index_member_source.unwrap()) |index_member| {
+                            it.builder.symbols.items[symbol_id].members[index_member].layout = .indirect;
+                        }
                         continue;
                     }
-                    const value = visited[index_next];
+                    const value = it.visited[index_next];
                     if (value == gen) {
-                        std.log.info("< CYCLE DETECTED >", .{});
+                        try it.addCycleError(symbol_id, &dep);
                         continue;
                     } else if (value == 0) {
-                        inner(builder, cycle, visited, @intCast(index_next), gen);
+                        try it.visit(@intCast(index_next), gen);
                     }
                 }
                 std.log.info("now: {}", .{symbol_id});
             }
-        }.inner;
+        };
 
-        var visited: []u16 = try self.allocator_transient.alloc(u16, 64);
-        defer self.allocator_transient.free(visited);
+        var tarjan: SymbolCycleIterator = try .init(self.allocator_transient, &self.dependencies);
+
+        const initial_size: usize = 64;
+        var memory: []u16 = try self.allocator_transient.alloc(u16,initial_size * 2);
+        defer self.allocator_transient.free(memory);
+
+        var visited: []u16 = memory[0..initial_size];
+        var stack: []u16 = memory[initial_size..];
 
         while (try tarjan.next(self.allocator_transient)) |symbols| {
-            if (visited.len < symbols.len) {
-                visited = try self.allocator_transient.realloc(visited, symbols.len);
-            }
-            @memset(visited, 0);
-
             if (symbols.len >= std.math.maxInt(u16)) {
                 // FIX: Create an error for this and stop the world because we can't really process this.
             }
 
+            if (visited.len < symbols.len) {
+                memory = try self.allocator_transient.realloc(memory, symbols.len * 2);
+                visited = memory[0..symbols.len];
+                stack = memory[symbols.len..];
+            }
+            @memset(visited[0..symbols.len], 0);
+
+            var ctx: Context = .{
+                .builder = self,
+                .cycle = symbols,
+                .visited = visited,
+                .stack = .initBuffer(stack),
+            };
+
             for (0..symbols.len) |index| {
                 if (visited[index] == 0) {
-                    processCycle(self, symbols, visited, @intCast(index), @intCast(index+1));
+                    try ctx.visit(@intCast(index), @intCast(index+1));
                 }
             }
         }
