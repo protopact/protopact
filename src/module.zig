@@ -67,7 +67,7 @@ pub const LoadError = struct {
             message: []const u8,
             code: parser.PragmaError.Code,
         },
-        duplicated_symbol: struct {
+        redefined_symbol: struct {
             name: []const u8,
             path: []const u8,
             range: ast.Range,
@@ -423,7 +423,7 @@ const ModuleBuilder = struct {
             const load_error: LoadError = .{
                 .path = new_file.path,
                 .details = .{
-                    .duplicated_symbol = .{
+                    .redefined_symbol = .{
                         .name = name,
                         .path = existing_file.path,
                         .range = existing_symbol.decl.rangeOfName(),
@@ -1099,7 +1099,7 @@ const ModuleBuilder = struct {
 
     // TODO : Use a scratch buffer to avoid memory allocations and use a fixed buffer and THEN copy what is needed.
 
-    fn sortSymbols(self: *ModuleBuilder) Allocator.Error!void {
+    fn buildSymbols(self: *ModuleBuilder) Allocator.Error!void {
         //
         // In this step, we want to find the correct order to resolve dependencies so that
         // each symbol has all of its strong dependencies resolved aside from illegal cyclic
@@ -1152,7 +1152,7 @@ const ModuleBuilder = struct {
                 try it.builder.addError(.{
                     .path = file.path,
                     .details = .{ .cyclic_dependency = .{ .symbols = errors } },
-                    .location = null,
+                    .location = .{ .range = errors[0].range },
                 });
             }
 
@@ -1179,7 +1179,7 @@ const ModuleBuilder = struct {
                         try it.visit(@intCast(index_next), gen);
                     }
                 }
-                std.log.info("now: {}", .{symbol_id});
+                // std.log.info("now: {}", .{symbol_id});
             }
         };
 
@@ -1234,7 +1234,7 @@ const ModuleBuilder = struct {
         //          illegal cycles exist. This order determines what symbols should get
         //          processed first in order to ensure every referenced symbol is already
         //          available.
-        try self.sortSymbols();
+        try self.buildSymbols();
     }
 
     // Add a file in the module trie.

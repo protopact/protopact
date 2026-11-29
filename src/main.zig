@@ -2,15 +2,195 @@ const std = @import("std");
 const parser = @import("parser.zig");
 const astcoder = @import("astcoder.zig");
 const module = @import("module.zig");
+const LineMap = @import("LineMap.zig");
+
+const Allocator = std.mem.Allocator;
+
+
+// src/module.zig:148:47: error: expected '{', found 'an identifier'
+//         const Dependency = packed struct (u48) 
+const ErrorLogger = struct {
+    const FileContext = struct {
+        content: []const u8,
+        line_map: LineMap,
+    };
+    const FileMap = std.StringHashMap(FileContext);
+
+    const Colors = struct {
+        bold_red: []const u8,
+        bold_white: []const u8,
+        bold_purple: []const u8,
+        bold_blue: []const u8,
+        bold_cyan: []const u8,
+        reset: []const u8,
+
+        const none: Colors = std.mem.zeroes(Colors);
+        const terminal: Colors = .{
+            .bold_white = "\x1b[1;37m",
+            .bold_red = "\x1b[1;31m",
+            .bold_purple = "\x1b[1;35m",
+            .bold_blue = "\x1b[0;34m",
+            .bold_cyan = "\x1b[0;36m",
+            .reset = "\x1b[0m",
+        };
+    };
+
+    files: FileMap,
+    root: std.Io.Dir,
+    io: std.Io,
+    allocator: Allocator,
+    writer: *std.Io.Writer,
+    colors: Colors = .terminal,
+
+    fn addFile(self: *ErrorLogger, path: []const u8) !*const FileContext {
+        const entry = try self.files.getOrPut(path);
+        if (!entry.found_existing) {
+            entry.value_ptr.content = try self.root.readFileAlloc(self.io, path, self.allocator, .unlimited);
+            entry.value_ptr.line_map = try LineMap.initSource(self.allocator, entry.value_ptr.content);
+        }
+        return entry.value_ptr;
+    }
+
+    // inline fn describe(load_error: module.LoadError) []const u8 {
+    //     return switch (load_error.details) {
+    //         .invalid_utf8 => "Invalid UTF-8 file content",
+    //         .parse_error => |x| x.message,
+    //         .redefined_symbol => "Symbol is redefined (duplicated)",
+    //         else => @tagName(load_error.details),
+    //     };
+    // }
+
+    fn writeSourceSpan(
+        self: *ErrorLogger,
+        ctx: *const FileContext,
+        loc: module.LoadError.Location,
+        start: LineMap.Position,
+    ) !void {
+        // FIX: here we should handle error.OutOfRange better.
+        switch (loc) {
+            .position => {
+                const line = try ctx.line_map.getLine(start.line);
+                try self.writer.print("{s}", .{ line });
+                for (0..start.column) |idx| {
+                    if (std.ascii.isWhitespace(line[idx])) {
+                        try self.writer.writeByte(line[idx]);
+                    } else {
+                        try self.writer.writeByte(' ');
+                    }
+                }
+                try self.write("^\n\n");
+            },
+            .range => |range| {
+                const end = try ctx.line_map.resolveOffset(range.end);
+                if (end.line != start.line) {
+                    // TODO: we should actually just use color for these lines.
+                    std.log.err("different", .{});
+                    return;
+                }
+                const line = try ctx.line_map.getLine(start.line);
+                try self.writer.print("{s}", .{ line });
+                for (0..start.column) |idx| {
+                    if (std.ascii.isWhitespace(line[idx])) {
+                        try self.writer.writeByte(line[idx]);
+                    } else {
+                        try self.writer.writeByte(' ');
+                    }
+                }
+                try self.write(self.colors.bold_purple);
+                for (start.column..end.column) |_|
+                    try self.writer.writeByte('~');
+                
+                try self.write(self.colors.reset);
+                try self.write("\n\n");
+            },
+        }
+    }
+
+    inline fn write(self: *ErrorLogger, content: []const u8) std.Io.Writer.Error!void {
+        _ = try self.writer.write(content);
+    }
+
+    inline fn writeHelp(self: *ErrorLogger, content: []const u8) std.Io.Writer.Error!void {
+        return self.writer.print("{s}help:{s} {s}\n\n", .{ self.colors.bold_cyan, self.colors.reset, content });
+    }
+
+    inline fn writeLocation(self: *ErrorLogger, path: []const u8, start: LineMap.Position) std.Io.Writer.Error!void {
+        try self.writer.print(
+            "{s}{s}:{}:{}{s}",
+            .{ self.colors.bold_white, path, start.line + 1, start.column + 1, self.colors.reset },
+        );
+    }
+
+    fn log(self: *ErrorLogger, load_error: module.LoadError) !void {
+        //
+        // NOTE: RESUME 2. also support multilines and update cyclic dependency so that it contains the location
+        //                 of the first cycle.
+        //              3. The syntax that uses range for a single character should really be a position.
+        //
+
+        const ctx: *const FileContext = try self.addFile(load_error.path);
+        if (load_error.location) |loc| {
+            const header_offset: usize = switch (loc) { .position => |pos| pos, .range => |range| range.start };
+            const start = try ctx.line_map.resolveOffset(header_offset);
+            try self.writeLocation(load_error.path, start);
+            try self.writer.print(": {s}error:{s} ", .{ self.colors.bold_red, self.colors.bold_white });
+
+            switch (load_error.details) {
+                .parse_error => |x| try self.write(x.message),
+                .redefined_symbol => |x| {
+                    try self.writer.print("duplicated definition of '{s}'\n{s}", .{ x.name, self.colors.reset });
+                    try self.writeSourceSpan(ctx, loc, start);
+                    const origin_ctx = try self.addFile(x.path);
+                    const origin_start = try origin_ctx.line_map.resolveOffset(x.range.start);
+                    try self.writer.print(
+                        "{s}--> first defined at {s}",
+                        .{ self.colors.bold_blue, self.colors.reset },
+                    );
+                    try self.writeLocation(x.path, origin_start);
+                    try self.write(":\n");
+                    try self.writeSourceSpan(origin_ctx, .{ .range = x.range }, origin_start);
+                    try self.writeHelp("rename or reuse existing definition");
+                    return;
+                },
+                else => try self.writer.print("err<{s}>", .{ @tagName(load_error.details) }),
+            }
+            try self.writer.writeByte('\n');
+            try self.write(self.colors.reset);
+            try self.writeSourceSpan(ctx, loc, start);
+            // now actually write the source!
+        } else {
+            try self.write("no location information\n");
+        }
+    }
+};
 
 pub fn main(init: std.process.Init) !void {
     const r = try module.build(init.arena.allocator(), init.io, .{ .source = .{ .module_root = "test/data/package" } });
+    const root_dir: std.Io.Dir = try std.Io.Dir.cwd().openDir(init.io, "test/data/package", .{});
+
+    var buffer: [1024]u8 = undefined;
+    var error_writer = std.Io.File.stderr().writer(init.io, &buffer);
+
+    var logger: ErrorLogger = .{
+        .files = .init(init.arena.allocator()),
+        .root = root_dir,
+        .io = init.io,
+        .allocator = init.arena.allocator(),
+        .writer = &error_writer.interface,
+    };
     for (r.errors) |e| {
-        // TODO : log the errors.
-        // var allocator = std.heap.stackFallback(1024, init.gpa);
-        // try std.fmt.allocPrint(allocator.get(), "", .{});
-        std.log.err("{s}: {s}", .{ @tagName(e.details), e.path });
+        logger.log(e) catch |err| {
+            std.log.err("log({s}) error: {s}", .{ e.path, @errorName(err) });
+        };
+        // const ctx = logger.addFile(init.io, init.arena.allocator(), e.path) catch |err| {
+        //     std.log.err("addFile({s}) error: {s}", .{e.path, @errorName(err)});
+        //     continue;
+        // };
+        //
+        // std.log.err("ctx: {}", .{ ctx.content.len });
+        // std.log.err("{s}: {s}", .{ @tagName(e.details), e.path });
     }
+    try error_writer.flush();
 }
 
 // pub fn main(init: std.process.Init) !void {

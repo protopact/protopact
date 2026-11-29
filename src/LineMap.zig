@@ -10,13 +10,14 @@ pub const Position = struct {
 };
 
 const Self = @This();
+const Error = error{ InvalidText, OutOfMemory };
 
 lines: std.ArrayList(usize) = .empty,
 source: []const u8 = &.{},
 
 pub const empty: Self = .{};
 
-pub fn initSource(allocator: std.mem.Allocator, source: []const u8) std.mem.Allocator.Error!Self {
+pub fn initSource(allocator: std.mem.Allocator, source: []const u8) Error!Self {
     var new: Self = .{.source = source };
     errdefer new.lines.clearAndFree(allocator);
     try new.update(allocator, source);
@@ -27,7 +28,7 @@ pub fn update(
     self: *Self,
     allocator: std.mem.Allocator,
     source: []const u8,
-) error{ InvalidText, OutOfMemory }!void {
+) Error!void {
     self.lines.clearRetainingCapacity();
     try self.lines.append(allocator, 0);
     self.source = source;
@@ -95,6 +96,15 @@ pub fn resolveOffsetEncoding(self: *const Self, encoding: Encoding, offset: usiz
         .Utf16 => utf16Length(line),
     };
     return Position{ .line = @intCast(line_index), .column = column };
+}
+
+pub fn getLine(self: *const Self, line: u32) error{OutOfRange}![]const u8 {
+    if (self.lines.items.len < line) {
+        return error.OutOfRange;
+    }
+    const start = self.lines.items[line];
+    const end = if (self.lines.items.len > (line + 1)) self.lines.items[line+1] else self.source.len;
+    return self.source[start..end];
 }
 
 pub fn resolvePosition(self: *const Self, encoding: Encoding, position: Position) error{OutOfRange}!usize {
