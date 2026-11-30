@@ -57,6 +57,7 @@ pub const SymbolKind = enum(u8) {
 pub const LoadError = struct {
     pub const Details = union(enum) {
         pub const Dependency = struct {
+            kind: SymbolKind,
             name: []const u8,
             path: []const u8,
             range: ast.Range,
@@ -75,12 +76,12 @@ pub const LoadError = struct {
         import_path_not_found,
         import_needs_alias,
         import_alias_invalid,
+        import_redefined: struct {
+            first_definition_range: ast.Range,
+        },
         multiple_bare_imports,
         unknown_member,
         unexpected_module_as_symbol,
-        unexpected_symbol_in_embed: struct {
-            kind: SymbolKind,
-        },
         unexpected_symbol: struct {
             actual: SymbolKind,
             acceptable: SymbolKind.Mask,
@@ -668,7 +669,13 @@ const ModuleBuilder = struct {
     }
 
     fn resolveImports(self: *ModuleBuilder) BuildError!void {
+        // Store used for duplication checks. Maps the first definition to its range.
+        var store: std.StringHashMap(ast.Range) = .init(self.allocator_transient);
+        defer store.deinit();
+
         for (self.files.items) |*file| {
+            defer store.clearRetainingCapacity();
+
             for (file.document.imports) |import_spec| {
                 // Resolve the module!
                 const node = self.resolveModule(import_spec.path.value) orelse {
@@ -701,10 +708,19 @@ const ModuleBuilder = struct {
 
                     break :blk node.name;
                 };
+                if (store.get(name)) |first_definition_range| {
+                    try self.addError(.{
+                        .details = .{ .import_redefined = .{ .first_definition_range = first_definition_range } },
+                        .path = file.path,
+                        .location = .{ .range = import_spec.range },
+                    });
+                    continue;
+                }
                 const import = try file.imports.addOne(self.allocator_transient);
                 import.name = name;
                 import.module = node;
                 import.used = false;
+                try store.put(name, import_spec.range);
                 if (import_spec.bare) {
                     if (file.bare_import != null) {
                         try self.addError(.{
@@ -1134,7 +1150,7 @@ const ModuleBuilder = struct {
                     const dep_file: *const File = &it.builder.files.items[dep_symbol.file_index];
                     const range: ast.Range = blk: {
                         if (dep.index_member_source.unwrap()) |member_index| {
-                            switch (symbol.decl) {
+                            switch (dep_symbol.decl) {
                                 .struct_def => |def| switch (def.members[member_index]) {
                                     .embed => |keypath| break :blk keypath.range,
                                     .field => |field| break :blk field.range,
@@ -1144,6 +1160,7 @@ const ModuleBuilder = struct {
                         } else break :blk symbol.decl.rangeOfName();
                     };
                     errors[error_index] = .{
+                        .kind = dep_symbol.decl.kind(),
                         .name = dep_symbol.name,
                         .range = range,
                         .path = dep_file.path,

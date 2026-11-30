@@ -61,7 +61,7 @@ const ErrorLogger = struct {
     // }
 
     fn writeSourceSpan(
-        self: *ErrorLogger,
+        self: *const ErrorLogger,
         ctx: *const FileContext,
         loc: module.LoadError.Location,
         start: LineMap.Position,
@@ -106,7 +106,7 @@ const ErrorLogger = struct {
         }
     }
 
-    inline fn write(self: *ErrorLogger, content: []const u8) std.Io.Writer.Error!void {
+    inline fn write(self: *const ErrorLogger, content: []const u8) std.Io.Writer.Error!void {
         _ = try self.writer.write(content);
     }
 
@@ -114,11 +114,26 @@ const ErrorLogger = struct {
         return self.writer.print("{s}help:{s} {s}\n\n", .{ self.colors.bold_cyan, self.colors.reset, content });
     }
 
-    inline fn writeLocation(self: *ErrorLogger, path: []const u8, start: LineMap.Position) std.Io.Writer.Error!void {
+    inline fn writeLocation(self: *const ErrorLogger, path: []const u8, start: LineMap.Position) std.Io.Writer.Error!void {
         try self.writer.print(
             "{s}{s}:{}:{}{s}",
             .{ self.colors.bold_white, path, start.line + 1, start.column + 1, self.colors.reset },
         );
+    }
+
+    /// Writes an end line char and resets colors.
+    inline fn endLine(self: *const ErrorLogger) std.Io.Writer.Error!void {
+        return self.writer.print("\n{s}", .{ self.colors.reset });
+    }
+
+    inline fn endLineAndWriteSourceSpan(
+        self: *const ErrorLogger,
+        ctx: *const FileContext,
+        loc: module.LoadError.Location,
+        start: LineMap.Position,
+    ) !void {
+        try self.endLine();
+        try self.writeSourceSpan(ctx, loc, start);
     }
 
     fn log(self: *ErrorLogger, load_error: module.LoadError) !void {
@@ -136,10 +151,11 @@ const ErrorLogger = struct {
             try self.writer.print(": {s}error:{s} ", .{ self.colors.bold_red, self.colors.bold_white });
 
             switch (load_error.details) {
+                .invalid_utf8 => try self.write("file content is not valid utf-8"),
                 .parse_error => |x| try self.write(x.message),
                 .redefined_symbol => |x| {
-                    try self.writer.print("duplicated definition of '{s}'\n{s}", .{ x.name, self.colors.reset });
-                    try self.writeSourceSpan(ctx, loc, start);
+                    try self.writer.print("duplicated definition of '{s}'", .{ x.name });
+                    try self.endLineAndWriteSourceSpan(ctx, loc, start);
                     const origin_ctx = try self.addFile(x.path);
                     const origin_start = try origin_ctx.line_map.resolveOffset(x.range.start);
                     try self.writer.print(
@@ -147,17 +163,98 @@ const ErrorLogger = struct {
                         .{ self.colors.bold_blue, self.colors.reset },
                     );
                     try self.writeLocation(x.path, origin_start);
-                    try self.write(":\n");
-                    try self.writeSourceSpan(origin_ctx, .{ .range = x.range }, origin_start);
+                    try self.write(":");
+                    try self.endLineAndWriteSourceSpan(origin_ctx, .{ .range = x.range }, origin_start);
                     try self.writeHelp("rename or reuse existing definition");
                     return;
                 },
-                else => try self.writer.print("err<{s}>", .{ @tagName(load_error.details) }),
+                .import_path_not_found => try self.write("could not resolve import path"),
+                .import_needs_alias => {
+                    try self.write("import statement needs an explicit name/alias");
+                    try self.endLineAndWriteSourceSpan(ctx, loc, start);
+                    try self.writeHelp(
+                        "the last segment of the import makes for an invalid import alias/name, assign an explicit name",
+                    );
+                    return;
+                },
+                .import_redefined => |x| {
+                    try self.write("import name/alias is already defined");
+                    try self.endLineAndWriteSourceSpan(ctx, loc, start);
+                    const origin_start = try ctx.line_map.resolveOffset(x.first_definition_range.start);
+                    try self.writer.print("{s}--> first defined at {s}", .{ self.colors.bold_blue, self.colors.reset });
+                    try self.writeLocation(load_error.path, origin_start);
+                    try self.write(":");
+                    try self.endLineAndWriteSourceSpan(ctx, .{ .range = x.first_definition_range }, origin_start);
+                    try self.writeHelp("use an explicit name/alias that is unique");
+                    return;
+                },
+                .import_alias_invalid => {
+                    try self.write("import name/alias is invalid");
+                    try self.endLineAndWriteSourceSpan(ctx, loc, start);
+                    try self.writeHelp(
+                        "use a unique name that is alphanumeric (and '_') and does not start with a number"
+                    );
+                    return;
+                },
+                .multiple_bare_imports => {
+                    try self.write("multiple imports marked as bare");
+                    try self.endLineAndWriteSourceSpan(ctx, loc, start);
+                    try self.writeHelp("only one import can be marked as bare in each file");
+                    return;
+                },
+                .unknown_member => try self.write("symbol not found"),
+                .unexpected_module_as_symbol => try self.write("expected symbol but received module/package"),
+                .unexpected_symbol => |x| {
+                    try self.write("expected ");
+                    var it = x.acceptable.iterator();
+                    const count = x.acceptable.count();
+                    var counter: u8 = 0;
+                    while (it.next()) |y| : (counter += 1) {
+                        const last_one = (count == counter + 1);
+                        if (last_one and count > 1) {
+                            try self.writer.print(" or `{s}`", .{ @tagName(y) });
+                        } else if (counter != 0) {
+                            try self.writer.print(", `{s}`", .{ @tagName(y) });
+                        } else {
+                            try self.writer.print("`{s}`", .{ @tagName(y) });
+                        }
+                    }
+                    try self.writer.print(" symbols but received `{s}`", .{ @tagName(x.actual) });
+                },
+                .literal_too_nested => {
+                    try self.write("literal is too deeply nested (>32)");
+                    try self.endLineAndWriteSourceSpan(ctx, loc, start);
+                    try self.writeHelp("for readability, consider using simpler literals or use @ref() if you really need this");
+                    return;
+                },
+                .cyclic_dependency => |x| {
+                    try self.writer.print(
+                        "illegal cycle: {s} `{s}` contains itself and therefore cannot be constructed",
+                        .{ @tagName(x.symbols[0].kind), x.symbols[0].name },
+                    );
+                    try self.endLine();
+
+                    var idx: usize = 1;
+                    while (idx <= x.symbols.len) : (idx += 1) {
+                        const current = x.symbols[idx-1];
+                        const next = x.symbols[if (idx == x.symbols.len) 0 else idx];
+                        try self.writer.print(
+                            "{s}--> `{s}` contains `{s}`{s}: ",
+                            .{ self.colors.bold_blue, current.name, next.name, self.colors.reset },
+                        );
+                        const current_ctx = try self.addFile(current.path);
+                        const current_start = try current_ctx.line_map.resolveOffset(current.range.start);
+                        if (idx != 1) {
+                            try self.writeLocation(current.path, current_start);
+                        }
+                        try self.endLineAndWriteSourceSpan(current_ctx, .{ .range = current.range }, current_start);
+                    }
+                    try self.writeHelp("consider using nullable fields and/or avoid cyclic embeds to break the cycle");
+                    return;
+                },
             }
-            try self.writer.writeByte('\n');
-            try self.write(self.colors.reset);
-            try self.writeSourceSpan(ctx, loc, start);
-            // now actually write the source!
+
+            try self.endLineAndWriteSourceSpan(ctx, loc, start);
         } else {
             try self.write("no location information\n");
         }
