@@ -51,15 +51,6 @@ const ErrorLogger = struct {
         return entry.value_ptr;
     }
 
-    // inline fn describe(load_error: module.LoadError) []const u8 {
-    //     return switch (load_error.details) {
-    //         .invalid_utf8 => "Invalid UTF-8 file content",
-    //         .parse_error => |x| x.message,
-    //         .redefined_symbol => "Symbol is redefined (duplicated)",
-    //         else => @tagName(load_error.details),
-    //     };
-    // }
-
     fn writeSourceSpan(
         self: *const ErrorLogger,
         ctx: *const FileContext,

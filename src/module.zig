@@ -124,10 +124,71 @@ const ModuleBuilder = struct {
     types: TypeArray = .{},
 
     dependencies: SymbolDependencies = .{}, // prepared in phase 2
+    output: Output = .{}, // prepared in phases 3 and 4
 
     const SymbolId = u31;
     const TypeId = u31;
     const ModuleId = u32;
+    const AnnotationId = enum (u32) { zero = 0, _ };
+    const StringId = u32;
+
+    const Output = struct {
+        const Symbol = struct {
+            name: StringId,
+            kind: SymbolKind,
+            annotations: AnnotationId,
+            data: Data.Slice,
+        };
+
+        const MemberData = struct {
+            const Tag = struct {
+                const Style = enum { assigned, explicit };
+
+                value: u16,
+                style: Style,
+            };
+
+            name: StringId,
+            tag: Tag,
+            data_type: Type.Ref,
+            annotation_id: AnnotationId,
+        };
+
+        const Data = struct {
+            payload: []const u32,
+
+            const Slice = struct {
+                start: usize,
+                len: u32,
+            };
+
+            fn assertType(comptime T: type) void {
+                if (@alignOf(T) != 4) {
+                    @compileError("only types with alignment of 4 bytes can be used in data section");
+                }
+            }
+
+            /// returns the number of payload blocks it takes to represent T.
+            fn blockCount(comptime T: type) usize {
+                comptime assertType(T);
+                return @sizeOf(T) / 4;
+            }
+
+            /// return a data slice that can be used to append to a payload writer for the value.
+            inline fn payloadFromValue(value: anytype) []const u32 {
+                return std.mem.bytesAsSlice(u32, std.mem.asBytes(value));
+            }
+
+            fn read(self: *const Data, comptime T: type, index: usize) struct { data: *const T, next: usize } {
+                const n = comptime blockCount(T);
+                return .{ .data = @ptrCast(&self.payload[index..][0..n]), .next = index + n };
+            }
+        };
+
+        symbols: []const Output.Symbol = &.{},
+        data: Data = .{},
+        annotations: []const struct {} = &.{},
+    };
 
     const SymbolDependencies = struct {
 
@@ -289,6 +350,8 @@ const ModuleBuilder = struct {
         }
     };
 
+    // TODO: add import not used errors
+
     const Symbol = struct {
         const Decl = union(enum) {
             struct_def: *const ast.Struct,
@@ -372,8 +435,6 @@ const ModuleBuilder = struct {
         symbols: std.ArrayList(SymbolId),
         documentation: ?[]const u8,
         // TODO: I should register the annotations here as well.
-
-        // TODO: add methods for finding, inserting and resolving.
 
         fn resolveModule(self: *Node, name: []const u8) ?*Node {
             var cursor: *Node = self.first_child orelse return null;
@@ -1115,7 +1176,7 @@ const ModuleBuilder = struct {
 
     // TODO : Use a scratch buffer to avoid memory allocations and use a fixed buffer and THEN copy what is needed.
 
-    fn buildSymbols(self: *ModuleBuilder) Allocator.Error!void {
+    fn buildSymbols(self: *ModuleBuilder) BuildError!void {
         //
         // In this step, we want to find the correct order to resolve dependencies so that
         // each symbol has all of its strong dependencies resolved aside from illegal cyclic
@@ -1173,7 +1234,7 @@ const ModuleBuilder = struct {
                 });
             }
 
-            fn visit(it: *@This(), index: u16, gen: u16) Allocator.Error!void {
+            fn visit(it: *@This(), index: u16, gen: u16) BuildError!void {
                 it.stack.appendAssumeCapacity(index);
                 defer it.stack.items.len -= 1;
 
@@ -1196,7 +1257,7 @@ const ModuleBuilder = struct {
                         try it.visit(@intCast(index_next), gen);
                     }
                 }
-                // std.log.info("now: {}", .{symbol_id});
+                try it.builder.buildSymbol(symbol_id);
             }
         };
 
@@ -1232,6 +1293,44 @@ const ModuleBuilder = struct {
                 if (visited[index] == 0) {
                     try ctx.visit(@intCast(index), @intCast(index+1));
                 }
+            }
+        }
+    }
+
+    fn buildSymbol(self: *ModuleBuilder, symbol_id: SymbolId) BuildError!void {
+        // NOTE: RESUME here.
+        //       1. Here we want to completely build the symbol aside from the annotations.
+        //       2. Then we build the annotations, the structs are all ready we go to the final phase.
+        //       3. Now check the annotations of each symbol, validate them against the source and
+        //          once build, finalize the type in some output format.
+        //       4. Once this is done, we are going to drop everything and work on the wasi system.
+        //       5. Once the wasi system is explored and I have a clear plan of action I start with the
+        //          language changes, finalize the tree-sitter and work on the LSP.
+        //       6. Then proceed on the wasi plug-ins.
+        //       7. Then come back and build modules and the module editor and C API.
+        //
+
+        // var tag_store: std.AutoHashMap(u16, void) = .init(self.allocator_transient);
+        // var annotation_id: AnnotationId = 1;
+
+        // If we pre-allocate the symbols, we can use the position of the type to refer to it.
+        // We can build the symbol content, then prepare package with symbols table where each symbol
+        // points to an object that has a name, data_id and annotation_id. Following those keys gives you
+        // access to the symbol information. We, then, hand this to the 
+
+        //
+        // NOTE: RESUME HERE: we can definitely calculate the tag on the self.symbol.members
+        //
+        const symbol: *const Symbol = &self.symbols.items[symbol_id];
+        switch (symbol.decl) {
+            // .struct_def => |x| {
+                // annotation_id += @intFromBool(x.annotations.len != 0);
+                // for (symbol.members) |member| {
+                //
+                // }
+            // },
+            else => {
+                std.log.info("Skipping {s} `{s}` for now", .{ @tagName(symbol.decl.kind()), symbol.name });
             }
         }
     }
@@ -1398,6 +1497,27 @@ pub fn build(allocator: Allocator, io: std.Io, opts: BuildOpts) BuildError!Build
     try loader.start();
 
     return BuildResult{ .errors = loader.errors.items };
+}
+
+test "Data Access" {
+    const t = std.testing;
+
+    var writer: std.ArrayList(u32) = .empty;
+    defer writer.deinit(t.allocator);
+
+    {
+        const value: ModuleBuilder.Output.MemberData = .{
+            .annotation_id = @fromBackingInt(1),
+            .data_type = .{ .id = 2, .nullable = true },
+            .name = 3,
+            .tag = .{ .value = 4, .style = .explicit },
+        };
+        _ = try writer.appendSlice(t.allocator, ModuleBuilder.Output.Data.payloadFromValue(&value));
+    }
+
+    const data: ModuleBuilder.Output.Data = .{ .payload = writer.items };
+    const result = data.read(ModuleBuilder.Output.MemberData, 0);
+    try t.expectEqual(@sizeOf(ModuleBuilder.Output.MemberData) / 4, result.next);
 }
 
 test "Constant Ref Iterator" {
