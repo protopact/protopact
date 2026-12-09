@@ -363,6 +363,10 @@ const Loader = struct {
         };
     }
 
+    inline fn getFile(self: *Loader, file_index: u32) *File {
+        return &self.files.items[file_index];
+    }
+
     const SymbolRegisterResult = struct {
         symbol: *Symbol,
         found_existing: bool,
@@ -384,9 +388,9 @@ const Loader = struct {
         if (result.found_existing) {
             const existing_symbol_index: usize = @intCast(result.value_ptr.*);
             const existing_symbol: *Symbol = &self.symbols.items[existing_symbol_index];
-            const existing_file: *File = &self.files.items[existing_symbol.file_index];
+            const existing_file: *File = self.getFile(existing_symbol.file_index);
 
-            const new_file: *File = &self.files.items[file_index];
+            const new_file: *File = self.getFile(file_index);
 
             const load_error: ModuleError = .{
                 .path = new_file.path,
@@ -502,7 +506,7 @@ const Loader = struct {
             }
         };
 
-        const file: *File = &self.files.items[symbol.file_index];
+        const file: *File = self.getFile(symbol.file_index);
         if (keypath.markers.len == 0) {
             // Local search only
             if (util.findSymbol(self, symbol.module.symbols.items, keypath.content)) |symbol_id| {
@@ -813,7 +817,7 @@ const Loader = struct {
     fn bindStruct(
         self: *Loader, symbol: *Symbol, x: *const ast.Struct
     ) LoadError!void {
-        const document: *const ast.Document = &self.files.items[symbol.file_index].document;
+        const document: *const ast.Document = &self.getFile(symbol.file_index).document;
 
         if (x.members.len >= std.math.maxInt(u16)) {
             // FIX: write an error here and give up!
@@ -870,7 +874,7 @@ const Loader = struct {
         while (true) {
             const value = it.next() catch {
                 return try self.addError(.{
-                    .path = self.files.items[symbol.file_index].path,
+                    .path = self.getFile(symbol.file_index).path,
                     .details = .literal_too_nested,
                     .location = .{ .position = x.value.range.start },
                 });
@@ -1112,7 +1116,7 @@ const Loader = struct {
 
             fn addCycleError(it: *@This(), symbol_id: SymbolIndex, dep: *const SymbolDependencies.Dependency) Allocator.Error!void {
                 const symbol: *const Symbol = &it.builder.symbols.items[symbol_id];
-                const file: *const File = &it.builder.files.items[symbol.file_index];
+                const file: *const File = it.builder.getFile(symbol.file_index);
                 if (dep.source_member_index.unwrap()) |index_member| {
                     it.builder.symbols.items[symbol_id].members[index_member].layout = .skip;
                 } else {
@@ -1125,7 +1129,7 @@ const Loader = struct {
                 for (it.stack.items, 0..) |stack_index, error_index| {
                     const id: SymbolIndex = it.cycle[stack_index];
                     const dep_symbol: *const Symbol = &it.builder.symbols.items[id];
-                    const dep_file: *const File = &it.builder.files.items[dep_symbol.file_index];
+                    const dep_file: *const File = it.builder.getFile(dep_symbol.file_index);
                     const range: ast.Range = blk: {
                         if (dep.source_member_index.unwrap()) |member_index| {
                             switch (dep_symbol.decl) {
@@ -1259,7 +1263,7 @@ const Loader = struct {
                     .field => |z| z.name.range,
                 };
                 try builder.addError(.{
-                    .path = builder.files.items[symbol.file_index].path,
+                    .path = builder.getFile(symbol.file_index).path,
                     .location = .{ .range = range },
                     .details = .{
                         .field_tag_conflict = .{
