@@ -1,14 +1,25 @@
-//! Schema modules are composed of children schema modules and a container for symbols.
 const std = @import("std");
 
-const parser = @import("parser.zig");
-const ast = @import("ast.zig");
-const LineMap = @import("LineMap.zig");
+const ast = @import("../ast.zig");
+const parser = @import("../parser.zig");
+const types = @import("types.zig");
+
+const Pir = @import("Pir.zig");
+const ConstantRefIterator = @import("ConstantRefIterator.zig");
 
 const Allocator = std.mem.Allocator;
 
+const SymbolKind = types.SymbolKind;
+const SymbolId = types.SymbolId;
+const TypeId = types.TypeId;
+const PackageId = types.PackageId;
+const AnnotationId = types.AnnotationId;
+const StringId = types.StringId;
+const Type = types.Type;
+
 // VirtualSourceLoader is an abstraction to allow iteration over
 pub const VirtualSourceLoader = struct {
+
     pub const Error = error {
         /// Returned when end of the iteration is reached.
         EndOfIteration,
@@ -16,6 +27,7 @@ pub const VirtualSourceLoader = struct {
         /// abort the module loading.
         Abort,
     };
+
     pub const Entry = struct {
         path: []const u8,
         content: []const u8,
@@ -34,10 +46,10 @@ pub const VirtualSourceLoader = struct {
     vtable: *const VTable,
 };
 
-pub const BuildOpts = struct {
+pub const LoadOpts = struct {
     source: union(enum) {
         /// The path to the directory that should be used for the root module.
-        module_root: []const u8,
+        root_dir: []const u8,
         /// Use a virtual source loader to iterate over all of the pragma files and their content.
         /// Module building and merging files into the module is still handled automatically.
         virtual_source: VirtualSourceLoader,
@@ -45,19 +57,10 @@ pub const BuildOpts = struct {
     allocator_transient: ?Allocator = null,
 };
 
-pub const SymbolKind = enum(u8) {
-    @"struct",
-    @"enum",
-    protocol,
-    @"const",
-
-    const Mask = std.EnumSet(SymbolKind);
-};
-
-pub const LoadError = struct {
+pub const ModuleError = struct {
     pub const Details = union(enum) {
         pub const Dependency = struct {
-            kind: SymbolKind,
+            kind: types.SymbolKind,
             name: []const u8,
             path: []const u8,
             range: ast.Range,
@@ -83,12 +86,17 @@ pub const LoadError = struct {
         unknown_member,
         unexpected_module_as_symbol,
         unexpected_symbol: struct {
-            actual: SymbolKind,
-            acceptable: SymbolKind.Mask,
+            actual: types.SymbolKind,
+            acceptable: types.SymbolKind.Mask,
         },
         literal_too_nested,
         cyclic_dependency: struct {
             symbols: []const Dependency
+        },
+        field_tag_conflict: struct {
+            tag: u32,
+            first_assignment_range: ast.Range, // field or embed that contains this explicit assignment
+            symbol_id: types.SymbolId,
         },
     };
 
@@ -102,358 +110,261 @@ pub const LoadError = struct {
     location: ?Location,
 };
 
-pub const BuildError = error{ VirtualSourceError, DirListError } || Allocator.Error;
-pub const BuildResult = struct {
-    errors: []const LoadError,
+pub const LoadError = error{ VirtualSourceError, DirListError } || Allocator.Error;
+pub const LoadResult = struct {
+    errors: []const ModuleError,
 };
 
+const SymbolDependencies = struct {
 
-const ModuleBuilder = struct {
+    //
+    // Dependency adjacency vector for symbol id S is targets[edges[S]..edges[S+1]]
+    // If the dependency is a member, index_member_source points to the index from the
+    // referrer's members.
+    //
+
+    const MemberIndex = enum(u16) {
+        none = std.math.maxInt(u16),
+        _,
+
+        fn unwrap(self: MemberIndex) ?u16 {
+            return if (self == .none) null else @intFromEnum(self);
+        }
+    };
+
+    const Dependency = packed struct (u48) {
+        source_member_index: MemberIndex,
+        strong: bool,
+        symbol_id: SymbolId,
+    };
+
+    const Compare = struct {
+        pub fn inner(_: void, a: SymbolDependencies.Dependency, b: SymbolDependencies.Dependency) bool {
+            return @backingInt(a) > @backingInt(b);
+        }
+    };
+
+    symbols: std.ArrayList(u32) = .empty,
+    targets: std.ArrayList(Dependency) = .empty,
+    index: usize = 0,
+
+    fn recordNextSymbol(self: *SymbolDependencies) void {
+        self.symbols.items[self.index] = @intCast(self.targets.items.len);
+        // sort the dependencies written for the previous symbol.
+        if (self.index != 0) {
+            const index_start = self.symbols.items[self.index-1];
+            const index_end = self.symbols.items[self.index];
+            const deps = self.targets.items[index_start..index_end];
+            std.sort.heap(SymbolDependencies.Dependency, deps, {}, Compare.inner);
+        }
+        self.index += 1;
+    }
+
+    fn symbolCount(self: *const SymbolDependencies) u32 {
+        return @intCast(self.symbols.items.len - 1);
+    }
+
+    fn getDependencies(self: *const SymbolDependencies, symbol_id: SymbolId) []const Dependency {
+        std.debug.assert(symbol_id < self.symbolCount());
+        const index_start = self.symbols.items[@intCast(symbol_id)];
+        const index_end = self.symbols.items[@intCast(symbol_id + 1)];
+        return self.targets.items[index_start..index_end];
+    }
+};
+
+const TypeArray = struct {
+    map: std.array_hash_map.Custom(Type, void, TypeArray.Context, false) = .empty,
+
+    const Context = struct {
+        pub fn hash(_: Context, a: Type) u32 {
+            var hasher: std.hash.Wyhash = .init(0);
+            std.hash.autoHash(&hasher, a);
+            return @truncate(hasher.final());
+        }
+        pub fn eql(_: Context, a: Type, b: Type, _: usize) bool {
+            return std.meta.eql(a, b);
+        }
+    };
+
+    fn putAssumeCapacity(self: *TypeArray, key: Type) void {
+        self.map.putAssumeCapacity(key, {});
+    }
+
+    fn addType(self: *TypeArray, allocator: Allocator, key: Type) Allocator.Error!TypeId {
+        const result = try self.map.getOrPut(allocator, key);
+        return @intCast(result.index);
+    }
+
+    fn getTypeAssumeSafe(self: *const TypeArray, type_id: TypeId) Type {
+        return self.map.keys()[type_id];
+    }
+};
+
+const Import = struct {
+    name: []const u8,
+    module: *Node,
+    used: bool,
+
+    fn isValidName(name: []const u8) bool {
+        if (name.len == 0) {
+            return false;
+        }
+        if (name[0] != '_' and !std.ascii.isAlphabetic(name[0])) {
+            return false;
+        }
+        for (name[1..]) |char| switch (char) {
+            '_', 'a' ... 'z', 'A' ... 'Z', '0' ... '9' => {},
+            else => return false,
+        };
+        return true;
+    }
+};
+
+const File = struct {
+    path: []const u8,
+    document: ast.Document,
+    imports: std.ArrayList(Import), // prepared in phase 2
+    bare_import: ?*const Import,
+
+    inline fn findImport(self: *File, name: []const u8) ?*Import {
+        for (self.imports.items) |*import| if (std.mem.eql(u8, import.name, name)) {
+            return import;
+        };
+        
+        return null;
+    }
+};
+
+const Symbol = struct {
+    const Decl = union(enum) {
+        struct_def: *const ast.Struct,
+        enum_def: *const ast.Enum,
+        protocol_def: *const ast.Protocol,
+        constant_def: *const ast.Constant,
+
+        fn rangeOfName(self: *const Decl) ast.Range {
+            return switch (self.*) {
+                .struct_def => |v| v.name.range,
+                .enum_def => |v| v.name.range, 
+                .protocol_def => |v| v.name.range, 
+                .constant_def => |v| v.name.range, 
+            };
+        }
+
+        inline fn kind(self: *const Decl) SymbolKind {
+            return switch (self.*) {
+                .struct_def => .@"struct",
+                .enum_def => .@"enum", 
+                .protocol_def => .protocol, 
+                .constant_def => .@"const", 
+            };
+        }
+    };
+
+    const FieldLayout = enum {
+        skip,
+        inlined,
+        indirect,
+    };
+
+    const Member = struct {
+        ref: Type.Ref,
+        layout: FieldLayout,
+    };
+
+    name: []const u8,
+    module: *Node,
+    file_index: u32,
+    decl: Decl,
+    members: []Member = &.{},
+};
+
+const SymbolKey = struct {
+    module_id: PackageId,
+    name: []const u8,
+
+    const Context = struct {
+        pub fn hash(_: Context, key: SymbolKey) u64 {
+            var hasher = std.hash.Wyhash.init(0);
+            hasher.update(std.mem.asBytes(&key.module_id));
+            hasher.update(key.name);
+            return hasher.final();
+        }
+
+        pub fn eql(_: Context, one: SymbolKey, another: SymbolKey) bool {
+            return one.module_id == another.module_id and std.mem.eql(u8, one.name, another.name);
+        }
+    };
+};
+
+const StringContext = struct {
+    pub fn hash(_: @This(), key: []const u8) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        hasher.update(key);
+        return hasher.final();
+    }
+
+    pub fn eql(_: @This(), one: []const u8, another: []const u8) bool {
+        return std.mem.eql(u8, one, another);
+    }
+};
+
+const Node = struct {
+    id: PackageId,
+    name: []const u8,
+    parent: ?*Node,
+    first_child: ?*Node,
+    next_sibling: ?*Node,
+    symbols: std.ArrayList(SymbolId),
+    documentation: ?[]const u8,
+    // TODO: I should register the annotations here as well.
+
+    fn resolveModule(self: *Node, name: []const u8) ?*Node {
+        var cursor: *Node = self.first_child orelse return null;
+
+        while (true) {
+            if (std.mem.eql(u8, name, cursor.name)) {
+                return cursor;
+            }
+            cursor = cursor.next_sibling orelse return null;
+        }
+    }
+};
+
+const Loader = struct {
     io: std.Io,
     allocator_output: Allocator,
     allocator_transient: Allocator,
-    opts: BuildOpts,
+    opts: LoadOpts,
 
-    errors: std.ArrayList(LoadError) = .empty,
+    errors: std.ArrayList(ModuleError) = .empty,
 
     symbols: std.ArrayList(Symbol) = .empty,
     symbols_cache: std.HashMapUnmanaged(SymbolKey, u32, SymbolKey.Context, 80) = .empty,
     modules: Node = std.mem.zeroes(Node), // root module is always available!
-    next_module_id: ModuleId = 1,
+    next_module_id: PackageId = 1,
     files: std.ArrayList(File) = .empty,
     types: TypeArray = .{},
 
     dependencies: SymbolDependencies = .{}, // prepared in phase 2
-    output: Output = .{}, // prepared in phases 3 and 4
+    pir_builder: Pir.Builder, // prepared in phases 3 and 4
 
-    const SymbolId = u31;
-    const TypeId = u31;
-    const ModuleId = u32;
-    const AnnotationId = enum (u32) { zero = 0, _ };
-    const StringId = u32;
+    // TODO : turn these into enums so that optionals are a possibility.
 
-    const Output = struct {
-        const Symbol = struct {
-            name: StringId,
-            kind: SymbolKind,
-            annotations: AnnotationId,
-            data: Data.Slice,
-        };
+    // TODO: include spans as well.
 
-        const MemberData = struct {
-            const Tag = struct {
-                const Style = enum { assigned, explicit };
 
-                value: u16,
-                style: Style,
-            };
-
-            name: StringId,
-            tag: Tag,
-            data_type: Type.Ref,
-            annotation_id: AnnotationId,
-        };
-
-        const Data = struct {
-            payload: []const u32,
-
-            const Slice = struct {
-                start: usize,
-                len: u32,
-            };
-
-            fn assertType(comptime T: type) void {
-                if (@alignOf(T) != 4) {
-                    @compileError("only types with alignment of 4 bytes can be used in data section");
-                }
-            }
-
-            /// returns the number of payload blocks it takes to represent T.
-            fn blockCount(comptime T: type) usize {
-                comptime assertType(T);
-                return @sizeOf(T) / 4;
-            }
-
-            /// return a data slice that can be used to append to a payload writer for the value.
-            inline fn payloadFromValue(value: anytype) []const u32 {
-                return std.mem.bytesAsSlice(u32, std.mem.asBytes(value));
-            }
-
-            fn read(self: *const Data, comptime T: type, index: usize) struct { data: *const T, next: usize } {
-                const n = comptime blockCount(T);
-                return .{ .data = @ptrCast(&self.payload[index..][0..n]), .next = index + n };
-            }
-        };
-
-        symbols: []const Output.Symbol = &.{},
-        data: Data = .{},
-        annotations: []const struct {} = &.{},
-    };
-
-    const SymbolDependencies = struct {
-
-        //
-        // Dependency adjacency vector for symbol id S is targets[edges[S]..edges[S+1]]
-        // If the dependency is a member, index_member_source points to the index from the
-        // referrer's members.
-        //
-
-        const MemberIndex = enum(u16) {
-            none = std.math.maxInt(u16),
-            _,
-
-            fn unwrap(self: MemberIndex) ?u16 {
-                return if (self == .none) null else @intFromEnum(self);
-            }
-        };
-
-        const Dependency = packed struct (u48) {
-            index_member_source: MemberIndex,
-            strong: bool,
-            symbol_id: SymbolId,
-        };
-
-        const Compare = struct {
-            pub fn inner(_: void, a: SymbolDependencies.Dependency, b: SymbolDependencies.Dependency) bool {
-                return @backingInt(a) > @backingInt(b);
-            }
-        };
-
-        symbols: std.ArrayList(u32) = .empty,
-        targets: std.ArrayList(Dependency) = .empty,
-        index: usize = 0,
-
-        fn recordNextSymbol(self: *SymbolDependencies) void {
-            self.symbols.items[self.index] = @intCast(self.targets.items.len);
-            // sort the dependencies written for the previous symbol.
-            if (self.index != 0) {
-                const index_start = self.symbols.items[self.index-1];
-                const index_end = self.symbols.items[self.index];
-                const deps = self.targets.items[index_start..index_end];
-                std.sort.heap(SymbolDependencies.Dependency, deps, {}, Compare.inner);
-            }
-            self.index += 1;
-        }
-
-        fn symbolCount(self: *const SymbolDependencies) u32 {
-            return @intCast(self.symbols.items.len - 1);
-        }
-
-        fn getDependencies(self: *const SymbolDependencies, symbol_id: SymbolId) []const Dependency {
-            std.debug.assert(symbol_id < self.symbolCount());
-            const index_start = self.symbols.items[@intCast(symbol_id)];
-            const index_end = self.symbols.items[@intCast(symbol_id + 1)];
-            return self.targets.items[index_start..index_end];
-        }
-    };
-
-    const Type = union(enum) {
-        const ids = struct {
-            const unknown: TypeId = 0;
-            const string: TypeId = 1;
-            const boolean: TypeId = 2;
-            const bytes: TypeId = 3;
-            const uint8: TypeId = 4;
-            const uint16: TypeId = 5;
-            const uint32: TypeId = 6;
-            const uint64: TypeId = 7;
-            const uint128: TypeId = 8;
-            const int8: TypeId = 9;
-            const int16: TypeId = 10;
-            const int32: TypeId = 11;
-            const int64: TypeId = 12;
-            const int128: TypeId = 13;
-            const float16: TypeId = 14;
-            const float32: TypeId = 15;
-            const float64: TypeId = 16;
-        };
-
-        const Ref = packed struct(u32) { id: TypeId, nullable: bool };
-        const Integer = struct { bits: u8, signed: bool };
-        const Float = enum { float16, float32, float64 };
-        const Primitive = union(enum) {
-            integer: Integer,
-            float: Float,
-            string,
-            bytes,
-            boolean,
-        };
-        const Map = struct { key: TypeId, value: Ref };
-
-        primitive: Primitive,
-        named: SymbolId,
-        list: Ref,
-        map: Map,
-        unknown,
-    };
-
-    const TypeArray = struct {
-        map: std.array_hash_map.Custom(Type, void, TypeArray.Context, false) = .empty,
-
-        const Context = struct {
-            pub fn hash(_: Context, a: Type) u32 {
-                var hasher: std.hash.Wyhash = .init(0);
-                std.hash.autoHash(&hasher, a);
-                return @truncate(hasher.final());
-            }
-            pub fn eql(_: Context, a: Type, b: Type, _: usize) bool {
-                return std.meta.eql(a, b);
-            }
-        };
-
-        fn putAssumeCapacity(self: *TypeArray, key: Type) void {
-            self.map.putAssumeCapacity(key, {});
-        }
-
-        fn addType(self: *TypeArray, allocator: Allocator, key: Type) Allocator.Error!TypeId {
-            const result = try self.map.getOrPut(allocator, key);
-            return @intCast(result.index);
-        }
-
-        fn getTypeAssumeSafe(self: *const TypeArray, type_id: TypeId) Type {
-            return self.map.keys()[type_id];
-        }
-    };
-
-    const File = struct {
-        path: []const u8,
-        document: ast.Document,
-        imports: std.ArrayList(Import), // prepared in phase 2
-        bare_import: ?*const Import,
-
-        inline fn findImport(self: *File, name: []const u8) ?*Import {
-            for (self.imports.items) |*import| if (std.mem.eql(u8, import.name, name)) {
-                return import;
-            };
-            
-            return null;
-        }
-    };
-
-    const Import = struct {
-        name: []const u8,
-        module: *Node,
-        used: bool,
-
-        fn isValidName(name: []const u8) bool {
-            if (name.len == 0) {
-                return false;
-            }
-            if (name[0] != '_' and !std.ascii.isAlphabetic(name[0])) {
-                return false;
-            }
-            for (name[1..]) |char| switch (char) {
-                '_', 'a' ... 'z', 'A' ... 'Z', '0' ... '9' => {},
-                else => return false,
-            };
-            return true;
-        }
-    };
 
     // TODO: add import not used errors
 
-    const Symbol = struct {
-        const Decl = union(enum) {
-            struct_def: *const ast.Struct,
-            enum_def: *const ast.Enum,
-            protocol_def: *const ast.Protocol,
-            constant_def: *const ast.Constant,
-
-            fn rangeOfName(self: *const Decl) ast.Range {
-                return switch (self.*) {
-                    .struct_def => |v| v.name.range,
-                    .enum_def => |v| v.name.range, 
-                    .protocol_def => |v| v.name.range, 
-                    .constant_def => |v| v.name.range, 
-                };
-            }
-
-            inline fn kind(self: *const Decl) SymbolKind {
-                return switch (self.*) {
-                    .struct_def => .@"struct",
-                    .enum_def => .@"enum", 
-                    .protocol_def => .protocol, 
-                    .constant_def => .@"const", 
-                };
-            }
-        };
-
-        const FieldLayout = enum {
-            skip,
-            inlined,
-            indirect,
-        };
-
-        const Member = struct {
-            ref: Type.Ref,
-            layout: FieldLayout,
-        };
-
-        name: []const u8,
-        module: *Node,
-        file_index: u32,
-        decl: Decl,
-        members: []Member = &.{},
-    };
-
-    const SymbolKey = struct {
-        module_id: ModuleId,
-        name: []const u8,
-
-        const Context = struct {
-            pub fn hash(_: Context, key: SymbolKey) u64 {
-                var hasher = std.hash.Wyhash.init(0);
-                hasher.update(std.mem.asBytes(&key.module_id));
-                hasher.update(key.name);
-                return hasher.final();
-            }
-
-            pub fn eql(_: Context, one: SymbolKey, another: SymbolKey) bool {
-                return one.module_id == another.module_id and std.mem.eql(u8, one.name, another.name);
-            }
-        };
-    };
-
-    const StringContext = struct {
-        pub fn hash(_: @This(), key: []const u8) u64 {
-            var hasher = std.hash.Wyhash.init(0);
-            hasher.update(key);
-            return hasher.final();
-        }
-
-        pub fn eql(_: @This(), one: []const u8, another: []const u8) bool {
-            return std.mem.eql(u8, one, another);
-        }
-    };
-
-    const Node = struct {
-        id: ModuleId,
-        name: []const u8,
-        parent: ?*Node,
-        first_child: ?*Node,
-        next_sibling: ?*Node,
-        symbols: std.ArrayList(SymbolId),
-        documentation: ?[]const u8,
-        // TODO: I should register the annotations here as well.
-
-        fn resolveModule(self: *Node, name: []const u8) ?*Node {
-            var cursor: *Node = self.first_child orelse return null;
-
-            while (true) {
-                if (std.mem.eql(u8, name, cursor.name)) {
-                    return cursor;
-                }
-                cursor = cursor.next_sibling orelse return null;
-            }
-        }
-    };
-
-    fn init(allocator: Allocator, io: std.Io, opts: BuildOpts) ModuleBuilder {
+    fn init(allocator: Allocator, io: std.Io, opts: LoadOpts) Loader {
+        const allocator_scratch: Allocator = opts.allocator_transient orelse allocator;
         return .{
             .allocator_output = allocator,
-            .allocator_transient = opts.allocator_transient orelse allocator,
+            .allocator_transient = allocator_scratch,
             .io = io,
             .opts = opts,
+            .pir_builder = .init(allocator, allocator_scratch),
         };
     }
 
@@ -463,12 +374,12 @@ const ModuleBuilder = struct {
     };
 
     fn registerSymbol(
-        self: *ModuleBuilder,
+        self: *Loader,
         module: *Node,
         name: []const u8,
         file_index: u32,
         decl: Symbol.Decl,
-    ) BuildError!SymbolRegisterResult {
+    ) LoadError!SymbolRegisterResult {
         // TODO: Make sure we return an error on conflict
         // First make sure the symbol is not already registered.
         const result = try self.symbols_cache.getOrPut(
@@ -482,7 +393,7 @@ const ModuleBuilder = struct {
 
             const new_file: *File = &self.files.items[file_index];
 
-            const load_error: LoadError = .{
+            const load_error: ModuleError = .{
                 .path = new_file.path,
                 .details = .{
                     .redefined_symbol = .{
@@ -512,7 +423,7 @@ const ModuleBuilder = struct {
         return .{ .symbol = symbol_ptr, .found_existing = false };
     }
 
-    inline fn createModule(self: *ModuleBuilder, name: []const u8) Allocator.Error!*Node {
+    inline fn createModule(self: *Loader, name: []const u8) Allocator.Error!*Node {
         var new_node: *Node = try self.allocator_transient.create(Node);
         new_node.* = std.mem.zeroes(Node);
         new_node.name = name;
@@ -521,7 +432,7 @@ const ModuleBuilder = struct {
         return new_node;
     }
 
-    fn resolveModule(self: *ModuleBuilder, module_path: []const u8) ?*Node {
+    fn resolveModule(self: *Loader, module_path: []const u8) ?*Node {
         std.debug.assert(module_path.len != 0);
 
         var cursor: *Node = &self.modules;
@@ -547,7 +458,7 @@ const ModuleBuilder = struct {
     };
 
     fn resolveSymbolAtKeyPath(
-        self: *ModuleBuilder,
+        self: *Loader,
         symbol: *Symbol,
         keypath: ast.KeyPath,
         comptime opts: SymbolResolutionOpts,
@@ -564,7 +475,7 @@ const ModuleBuilder = struct {
         //
         const util = struct {
             inline fn err(
-                s: *ModuleBuilder, file: *const File, details: LoadError.Details, range: ast.Range
+                s: *Loader, file: *const File, details: ModuleError.Details, range: ast.Range
             ) Allocator.Error!?SymbolId {
                 try s.addError(.{
                     .details = details,
@@ -575,12 +486,12 @@ const ModuleBuilder = struct {
             }
 
             inline fn ensureKind(
-                s: *ModuleBuilder, file: *const File, symbol_id: SymbolId, range: ast.Range
+                s: *Loader, file: *const File, symbol_id: SymbolId, range: ast.Range
             ) Allocator.Error!?SymbolId {
                 const target: *const Symbol = &s.symbols.items[symbol_id];
                 const actual_kind = target.decl.kind();
                 if (!opts.accepted_kinds.contains(actual_kind)) {
-                    const details: LoadError.Details = .{
+                    const details: ModuleError.Details = .{
                         .unexpected_symbol = .{ .acceptable = opts.accepted_kinds, .actual = actual_kind },
                     };
                     return err(s, file, details, range);
@@ -588,7 +499,7 @@ const ModuleBuilder = struct {
                 return symbol_id;
             }
 
-            inline fn findSymbol(s: *ModuleBuilder, items: []const SymbolId, name: []const u8) ?SymbolId {
+            inline fn findSymbol(s: *Loader, items: []const SymbolId, name: []const u8) ?SymbolId {
                 for (items) |id| if (std.mem.eql(u8, s.symbols.items[id].name, name)) {
                     return id;
                 };
@@ -644,12 +555,12 @@ const ModuleBuilder = struct {
         return util.err(self, file, .unexpected_module_as_symbol, keypath.range);
     }
 
-    inline fn addError(self: *ModuleBuilder, err: LoadError) Allocator.Error!void {
+    inline fn addError(self: *Loader, err: ModuleError) Allocator.Error!void {
         try self.errors.append(self.allocator_transient, err);
     }
 
     // Create module nodes in the trie for the given source file path.
-    fn getOrCreateModule(self: *ModuleBuilder, filepath: []const u8) Allocator.Error!*Node {
+    fn getOrCreateModule(self: *Loader, filepath: []const u8) Allocator.Error!*Node {
         // TODO: the name of the module has to get sanitized?
         const module_path = filepath[0..std.mem.lastIndexOfScalar(u8, filepath, '/') orelse filepath.len];
         var it = std.Io.Dir.path.componentIterator(module_path);
@@ -678,23 +589,23 @@ const ModuleBuilder = struct {
         return cursor;
     }
 
-    fn registerAllSymbols(self: *ModuleBuilder) BuildError!void {
+    fn registerAllSymbols(self: *Loader) LoadError!void {
         switch (self.opts.source) {
-            .module_root => |root| {
+            .root_dir => |root| {
                 var dir = std.Io.Dir.cwd().openDir(self.io, root, .{
                     .iterate = true,
                     .access_sub_paths = true,
                     .follow_symlinks = true,
                 }) catch |err| {
                     std.log.err("dir read error: {s}", .{ @errorName(err) });
-                    return BuildError.DirListError;
+                    return LoadError.DirListError;
                 };
                 var it = try dir.walk(self.allocator_transient);
                 defer it.deinit();
                 while (true) {
                     const entry = it.next(self.io) catch |err| {
                         std.log.err("dir read error: {s}", .{ @errorName(err) });
-                        return BuildError.DirListError;
+                        return LoadError.DirListError;
                     };
                     if (entry) |item| {
                         if (item.kind != .file) {
@@ -711,7 +622,7 @@ const ModuleBuilder = struct {
                             .unlimited,
                         ) catch |err| {
                             std.log.err("dir read error({s}): {s}", .{ item.path, @errorName(err) });
-                            return BuildError.DirListError;
+                            return LoadError.DirListError;
                         };
                         defer self.allocator_transient.free(content);
                         try self.addFile(item.path, content);
@@ -723,13 +634,13 @@ const ModuleBuilder = struct {
                     try self.addFile(entry.path, entry.content);
                 } else |err| switch (err) {
                     VirtualSourceLoader.Error.EndOfIteration => return,
-                    VirtualSourceLoader.Error.Abort => return BuildError.VirtualSourceError,
+                    VirtualSourceLoader.Error.Abort => return LoadError.VirtualSourceError,
                 }
             },
         }
     }
 
-    fn resolveImports(self: *ModuleBuilder) BuildError!void {
+    fn resolveImports(self: *Loader) LoadError!void {
         // Store used for duplication checks. Maps the first definition to its range.
         var store: std.StringHashMap(ast.Range) = .init(self.allocator_transient);
         defer store.deinit();
@@ -798,7 +709,7 @@ const ModuleBuilder = struct {
     }
 
     const TypeInterner = struct {
-        builder: *ModuleBuilder,
+        builder: *Loader,
         document: *const ast.Document,
         symbol: *Symbol,
         index_member: SymbolDependencies.MemberIndex,
@@ -896,15 +807,15 @@ const ModuleBuilder = struct {
                 return Type.ids.unknown;
             try self.builder.dependencies.targets.append(
                 self.builder.allocator_transient,
-                .{ .symbol_id = id, .strong = strong, .index_member_source = self.index_member },
+                .{ .symbol_id = id, .strong = strong, .source_member_index = self.index_member },
             );
             return self.builder.types.addType(self.builder.allocator_transient, .{ .named = id });
         }
     };
 
     fn bindStruct(
-        self: *ModuleBuilder, symbol: *Symbol, x: *const ast.Struct
-    ) BuildError!void {
+        self: *Loader, symbol: *Symbol, x: *const ast.Struct
+    ) LoadError!void {
         const document: *const ast.Document = &self.files.items[symbol.file_index].document;
 
         if (x.members.len >= std.math.maxInt(u16)) {
@@ -920,8 +831,17 @@ const ModuleBuilder = struct {
             .embed => |y| if (try self.resolveSymbolAtKeyPath(symbol, y, resolution_opts)) |id| {
                 try self.dependencies.targets.append(
                     self.allocator_transient,
-                    .{ .symbol_id = id, .strong = true, .index_member_source = @fromBackingInt(@intCast(idx)) }
+                    .{ .symbol_id = id, .strong = true, .source_member_index = @fromBackingInt(@intCast(idx)) }
                 );
+                symbol.members[idx] = .{
+                    .ref = .{
+                        .id = try self.types.addType(self.allocator_transient, .{ .named = id }),
+                        .nullable = false,
+                    },
+                    .layout = .inlined,
+                };
+            } else {
+                symbol.members[idx] = .{ .ref = .{ .id = 0, .nullable = false }, .layout = .skip };
             },
             .field => |y| {
                 var interner: TypeInterner = .{
@@ -932,15 +852,15 @@ const ModuleBuilder = struct {
                 };
                 symbol.members[idx] = .{
                     .ref = try interner.resolveType(&y.data_type, true),
-                    .layout = .inlined
+                    .layout = .inlined,
                 };
             },
         };
     }
 
     fn bindConstant(
-        self: *ModuleBuilder, symbol: *Symbol, x: *const ast.Constant
-    ) BuildError!void {
+        self: *Loader, symbol: *Symbol, x: *const ast.Constant
+    ) LoadError!void {
         const resolution_opts: SymbolResolutionOpts = comptime .{
             .accepted_kinds = .full,
             .accept_superfluous_segments = true,
@@ -962,15 +882,15 @@ const ModuleBuilder = struct {
             if (try self.resolveSymbolAtKeyPath(symbol, value, resolution_opts)) |id| {
                 try self.dependencies.targets.append(
                     self.allocator_transient,
-                    .{ .symbol_id = id, .strong = true, .index_member_source = .none },
+                    .{ .symbol_id = id, .strong = true, .source_member_index = .none },
                 );
             }
         }
     }
 
     fn bindProtocol(
-        self: *ModuleBuilder, symbol: *Symbol, x: *const ast.Protocol
-    ) BuildError!void {
+        self: *Loader, symbol: *Symbol, x: *const ast.Protocol
+    ) LoadError!void {
         const resolution_opts: SymbolResolutionOpts = comptime .{ .accepted_kinds = .initOne(.@"struct") };
 
         for (x.funcs) |*y| {
@@ -979,7 +899,7 @@ const ModuleBuilder = struct {
                 if (try self.resolveSymbolAtKeyPath(symbol, arg.name, resolution_opts)) |id| {
                     try self.dependencies.targets.append(
                         self.allocator_transient,
-                        .{ .symbol_id = id, .strong = false, .index_member_source = .none },
+                        .{ .symbol_id = id, .strong = false, .source_member_index = .none },
                     );
                 }
             };
@@ -987,7 +907,7 @@ const ModuleBuilder = struct {
     }
 
     // FIX: Maybe we need a binder struct as well.
-    fn bindSymbols(self: *ModuleBuilder) BuildError!void {
+    fn bindSymbols(self: *Loader) LoadError!void {
         // In this phase, we must build the adjacency vector.
         // Let L represent the number of symbols registered.
         // We must prepare an array that holds L+1 which holds the
@@ -1000,6 +920,7 @@ const ModuleBuilder = struct {
         try self.dependencies.targets.ensureTotalCapacity(self.allocator_transient, self.symbols.items.len / 2);
 
         // Insert reserved primitives.
+        // TODO: consider using an enum for TypeId with some ids as enum values.
         try self.types.map.ensureTotalCapacity(self.allocator_transient, 128);
         self.types.putAssumeCapacity(.unknown);
         self.types.putAssumeCapacity(.{ .primitive = .string });
@@ -1176,7 +1097,7 @@ const ModuleBuilder = struct {
 
     // TODO : Use a scratch buffer to avoid memory allocations and use a fixed buffer and THEN copy what is needed.
 
-    fn buildSymbols(self: *ModuleBuilder) BuildError!void {
+    fn buildSymbols(self: *Loader) LoadError!void {
         //
         // In this step, we want to find the correct order to resolve dependencies so that
         // each symbol has all of its strong dependencies resolved aside from illegal cyclic
@@ -1188,7 +1109,7 @@ const ModuleBuilder = struct {
         //
 
         const Context = struct {
-            builder: *ModuleBuilder,
+            builder: *Loader,
             cycle: []const SymbolId,
             visited: []u16,
             stack: std.ArrayList(u16),
@@ -1196,13 +1117,13 @@ const ModuleBuilder = struct {
             fn addCycleError(it: *@This(), symbol_id: SymbolId, dep: *const SymbolDependencies.Dependency) Allocator.Error!void {
                 const symbol: *const Symbol = &it.builder.symbols.items[symbol_id];
                 const file: *const File = &it.builder.files.items[symbol.file_index];
-                if (dep.index_member_source.unwrap()) |index_member| {
+                if (dep.source_member_index.unwrap()) |index_member| {
                     it.builder.symbols.items[symbol_id].members[index_member].layout = .skip;
                 } else {
                     // FIX: for the constants, we need to mark the entire symbol as not redemable.
                 }
                 const errors = try it.builder.allocator_output.alloc(
-                    LoadError.Details.Dependency,
+                    ModuleError.Details.Dependency,
                     it.stack.items.len,
                 );
                 for (it.stack.items, 0..) |stack_index, error_index| {
@@ -1210,7 +1131,7 @@ const ModuleBuilder = struct {
                     const dep_symbol: *const Symbol = &it.builder.symbols.items[id];
                     const dep_file: *const File = &it.builder.files.items[dep_symbol.file_index];
                     const range: ast.Range = blk: {
-                        if (dep.index_member_source.unwrap()) |member_index| {
+                        if (dep.source_member_index.unwrap()) |member_index| {
                             switch (dep_symbol.decl) {
                                 .struct_def => |def| switch (def.members[member_index]) {
                                     .embed => |keypath| break :blk keypath.range,
@@ -1234,7 +1155,7 @@ const ModuleBuilder = struct {
                 });
             }
 
-            fn visit(it: *@This(), index: u16, gen: u16) BuildError!void {
+            fn visit(it: *@This(), index: u16, gen: u16) LoadError!void {
                 it.stack.appendAssumeCapacity(index);
                 defer it.stack.items.len -= 1;
 
@@ -1244,7 +1165,7 @@ const ModuleBuilder = struct {
                 for (deps) |dep| {
                     const index_next = std.mem.findScalar(SymbolId, it.cycle, dep.symbol_id) orelse continue;
                     if (!dep.strong) {
-                        if (dep.index_member_source.unwrap()) |index_member| {
+                        if (dep.source_member_index.unwrap()) |index_member| {
                             it.builder.symbols.items[symbol_id].members[index_member].layout = .indirect;
                         }
                         continue;
@@ -1261,6 +1182,12 @@ const ModuleBuilder = struct {
             }
         };
 
+        // Prepare the output
+        self.pir_builder.symbols = try self.allocator_output.alloc(Pir.Symbol, self.symbols.items.len);
+
+        defer self.pir_builder.deinit();
+
+        // Prepare tarjan iterator
         var tarjan: SymbolCycleIterator = try .init(self.allocator_transient, &self.dependencies);
 
         const initial_size: usize = 64;
@@ -1297,7 +1224,7 @@ const ModuleBuilder = struct {
         }
     }
 
-    fn buildSymbol(self: *ModuleBuilder, symbol_id: SymbolId) BuildError!void {
+    fn buildSymbol(self: *Loader, symbol_id: SymbolId) LoadError!void {
         // NOTE: RESUME here.
         //       1. Here we want to completely build the symbol aside from the annotations.
         //       2. Then we build the annotations, the structs are all ready we go to the final phase.
@@ -1311,31 +1238,213 @@ const ModuleBuilder = struct {
         //
 
         // var tag_store: std.AutoHashMap(u16, void) = .init(self.allocator_transient);
-        // var annotation_id: AnnotationId = 1;
-
         // If we pre-allocate the symbols, we can use the position of the type to refer to it.
         // We can build the symbol content, then prepare package with symbols table where each symbol
         // points to an object that has a name, data_id and annotation_id. Following those keys gives you
         // access to the symbol information. We, then, hand this to the 
 
+        // TODO: I'll have to move the string_store elsewhere because I also need to prepare the packages.
+        //       [claude](https://claude.ai/chat/1c6c450b-6195-4b82-b75f-34d23f33519b)
         //
-        // NOTE: RESUME HERE: we can definitely calculate the tag on the self.symbol.members
-        //
+
+        const util = struct {
+            fn handleExplicitTag(
+                builder: *Loader, id: SymbolId, tag: u32, member_index: u32, range: ast.Range
+            ) Allocator.Error!Pir.MemberData.Tag {
+                const symbol: *const Symbol = &builder.symbols.items[id];
+                const def: *const ast.Struct = symbol.decl.struct_def;
+
+                const result = try builder.pir_builder.field_tag_seen.getOrPut(tag);
+                if (!result.found_existing or result.value_ptr.* == member_index) {
+                    result.value_ptr.* = member_index;
+                    return .{ .value = tag, .style = .explicit };
+                }
+                const first_assignment_range: ast.Range = switch (def.members[result.value_ptr.*]) {
+                    .embed => |z| z.range,
+                    .field => |z| z.name.range,
+                };
+                try builder.addError(.{
+                    .path = builder.files.items[symbol.file_index].path,
+                    .location = .{ .range = range },
+                    .details = .{
+                        .field_tag_conflict = .{
+                            .tag = tag,
+                            .first_assignment_range = first_assignment_range,
+                            .symbol_id = id,
+                        },
+                    },
+                });
+                return nextTag(builder, member_index);
+            }
+
+            fn nextTag(builder: *Loader, member_index: u32) Allocator.Error!Pir.MemberData.Tag {
+                while (true) {
+                    const result = try builder.pir_builder.field_tag_seen.getOrPut(builder.pir_builder.next_field_tag);
+                    defer builder.pir_builder.next_field_tag += 1;
+                    if (!result.found_existing) {
+                        result.value_ptr.* = member_index;
+                        return .{ .value = builder.pir_builder.next_field_tag, .style = .assigned };
+                    }
+                }
+            }
+
+            // iterates all of the embed fields of an already processed symbol and returns the count of
+            // fields that actually called the callback.
+            fn iterateEmbedFields(
+                builder: *Loader,
+                ctx: anytype,
+                parent_symbol_id: SymbolId,
+                member_index: u32,
+                comptime cb: fn (*Loader, @TypeOf(ctx), *const Pir.MemberData, u32) Allocator.Error!void
+            ) !u32 {
+                const parent_symbol: *const Symbol = &builder.symbols.items[parent_symbol_id];
+                if (parent_symbol.members[member_index].layout == .skip) {
+                    return 0;
+                }
+                const type_id: TypeId = parent_symbol.members[member_index].ref.id;
+                switch (builder.types.getTypeAssumeSafe(type_id)) {
+                    .unknown => {},
+                    .named => |id| {
+                        const embed_symbol: *const Pir.Symbol = &builder.pir_builder.symbols[id];
+                        std.debug.assert(builder.pir_builder.symbols[id].kind == .@"struct");
+                        var pos: usize = embed_symbol.data.start;
+                        for (0..embed_symbol.data.count) |_| {
+                            const member_data = Pir.Data.readFromSlice(
+                                Pir.MemberData,
+                                builder.pir_builder.data.items,
+                                pos,
+                            );
+                            pos = member_data.next;
+                            try cb(builder, ctx, member_data.data, member_index);
+                        }
+                        return embed_symbol.data.count;
+                    },
+                    else => |kind| std.debug.panic("unexpected type ref for embed: {s}", .{ @tagName(kind) }),
+                }
+                return 0;
+            }
+        };
+
         const symbol: *const Symbol = &self.symbols.items[symbol_id];
         switch (symbol.decl) {
-            // .struct_def => |x| {
-                // annotation_id += @intFromBool(x.annotations.len != 0);
-                // for (symbol.members) |member| {
-                //
-                // }
-            // },
+            .struct_def => |x| {
+                const ref: *Pir.Symbol = &self.pir_builder.symbols[symbol_id];
+                ref.name = try self.pir_builder.reserveStringId(symbol.name);
+                ref.annotations = self.pir_builder.reserveAnnotationId(x.annotations);
+                ref.kind = .@"struct";
+                ref.data.start = self.pir_builder.data.items.len;
+                ref.data.count = 0;
+
+                // add all of the tags
+                const def: *const ast.Struct = symbol.decl.struct_def;
+                for (def.members, 0..) |member, index| switch (member) {
+                    .embed => {
+                        const cb = struct {
+                            fn handle(
+                                builder: *Loader,
+                                _: void,
+                                member_data: *const Pir.MemberData,
+                                initial_index: u32,
+                            ) Allocator.Error!void {
+                                if (member_data.tag.style != .explicit) {
+                                    return;
+                                }
+                                const result = try builder.pir_builder.field_tag_seen.getOrPut(member_data.tag.value);
+                                if (result.found_existing) {
+                                    return;
+                                }
+                                result.value_ptr.* = initial_index;
+                            }
+                        }.handle;
+
+                        _ = try util.iterateEmbedFields(self, {}, symbol_id, @intCast(index), cb);
+                    },
+                    .field => |f| if (f.tag) |tag| {
+                        const result = try self.pir_builder.field_tag_seen.getOrPut(tag);
+                        if (result.found_existing) {
+                            continue;
+                        }
+                        result.value_ptr.* = @intCast(index);
+                    },
+                };
+
+                for (symbol.decl.struct_def.members, 0..) |member, index| switch (member) {
+                    .embed => |e| {
+                        const CallbackContext = struct {
+                            embed: ast.KeyPath,
+                            symbol_id: SymbolId,
+                        };
+
+                        const cb = struct {
+                            fn handle(
+                                builder: *Loader,
+                                ctx: CallbackContext,
+                                member_data: *const Pir.MemberData,
+                                member_index: u32,
+                            ) !void {
+                                const tag: Pir.MemberData.Tag = try if (member_data.tag.style == .explicit)
+                                    util.handleExplicitTag(
+                                        builder,
+                                        ctx.symbol_id,
+                                        member_data.tag.value,
+                                        member_index,
+                                        ctx.embed.range,
+                                    )
+                                else
+                                    util.nextTag(builder, member_index);
+
+                                const new_member_data: Pir.MemberData = .{
+                                    .name = member_data.name,
+                                    .tag = tag,
+                                    .data_type = member_data.data_type,
+                                    .annotations = member_data.annotations,
+                                };
+                                try builder.pir_builder.data.appendSlice(
+                                    builder.allocator_output,
+                                    Pir.Data.fromValue(&new_member_data),
+                                );
+                            }
+                        }.handle;
+
+                        ref.data.count += try util.iterateEmbedFields(
+                            self,
+                            CallbackContext{ .embed = e, .symbol_id = symbol_id },
+                            symbol_id,
+                            @intCast(index),
+                            cb,
+                        );
+                    },
+                    .field => |f| {
+                        // TODO: need to include the field layout. maybe the layout doesn't indicate skip and we use
+                        //       a separate field for that?
+                        if (symbol.members[index].layout == .skip) {
+                            continue;
+                        }
+                        const tag: Pir.MemberData.Tag = try if (f.tag) |tag| 
+                            util.handleExplicitTag(self, symbol_id, tag, @intCast(index), f.name.range)
+                        else
+                            util.nextTag(self, @intCast(index));
+                        const member_data: Pir.MemberData = .{
+                            .name = try self.pir_builder.reserveStringId(f.name.value),
+                            .tag = tag,
+                            .data_type = symbol.members[index].ref,
+                            .annotations = self.pir_builder.reserveAnnotationId(f.annotations.values),
+                        };
+                        try self.pir_builder.data.appendSlice(
+                            self.allocator_output,
+                            Pir.Data.fromValue(&member_data),
+                        );
+                        ref.data.count += 1;
+                    }
+                };
+            },
             else => {
                 std.log.info("Skipping {s} `{s}` for now", .{ @tagName(symbol.decl.kind()), symbol.name });
             }
         }
     }
 
-    fn start(self: *ModuleBuilder) BuildError!void {
+    fn start(self: *Loader) LoadError!void {
         // Phase 1: Load all of the files, insert all symbols into the symbol registry.
         //          Prepare all of the modules and register them in the module trie.
         //          At the end of the phase, we should have a record of all modules
@@ -1355,7 +1464,7 @@ const ModuleBuilder = struct {
 
     // Add a file in the module trie.
     // The file gets parsed, all of its symbols registered in the module trie and the symbol registry.
-    fn addFile(self: *ModuleBuilder, path: []const u8, content: []const u8) BuildError!void {
+    fn addFile(self: *Loader, path: []const u8, content: []const u8) LoadError!void {
         const result = parser.parse(self.allocator_transient, content, .{}) catch |err| switch (err) {
             error.InvalidUtf8 => {
                 try self.addError(.{ .path = path, .location = null, .details = .invalid_utf8 });
@@ -1374,7 +1483,7 @@ const ModuleBuilder = struct {
         if (!result.ok()) {
             // TODO: use a config to limit the number of errors per file and the number of files before giving up.
             for (result.errors) |parse_err| {
-                const err_location: ?LoadError.Location = blk: {
+                const err_location: ?ModuleError.Location = blk: {
                     if (parse_err.location) |loc| switch (loc) {
                         .position => |pos| break :blk .{ .position = pos },
                         .range => |range| break :blk .{ .range = range },
@@ -1410,188 +1519,14 @@ const ModuleBuilder = struct {
     }
 };
 
-const ConstantRefIterator = struct {
-    const Frame = struct {
-        value: *const ast.LiteralValue,
-        index: u16,
-
-        fn init(value: *const ast.LiteralValue) Frame {
-            return .{ .value = value, .index = 0 };
-        }
-    };
-    const MaxDepth = 32;
-
-    frames: [MaxDepth]Frame = undefined,
-    len: usize,
-
-    fn init(value: *const ast.LiteralValue) ConstantRefIterator {
-        var it: ConstantRefIterator = .{ .len = 1, };
-        it.frames[0] = .init(value);
-        return it;
-    }
-
-    inline fn popAssumeSafe(self: *ConstantRefIterator) void {
-        self.len -= 1;
-    }
-
-    inline fn push(self: *ConstantRefIterator, frame: Frame) error{TooNested}!void {
-        if (self.len == MaxDepth) {
-            return error.TooNested;
-        }
-        self.frames[self.len] = frame;
-        self.len += 1;
-    }
-
-    fn next(self: *ConstantRefIterator) error{TooNested}!?ast.KeyPath {
-        while (self.len != 0) {
-            const frame: *Frame = &self.frames[self.len - 1];
-            switch (frame.value.*) {
-                .array => |x| while (frame.index < x.len) {
-                    defer frame.index += 1;
-                    const value: *const ast.LiteralValue = &x[frame.index].literal;
-                    switch (value.*) {
-                        .array, .object => {
-                            try self.push(.init(value));
-                            break;
-                        },
-                        .ref => |y| return y,
-                        else => {}
-                    }
-                } else self.popAssumeSafe(),
-                .object => |x| while (frame.index < x.len) {
-                    defer frame.index += 1;
-                    const pair: *const ast.Pair = &x[frame.index];
-
-                    if (pair.key == .ref) {
-                        try self.push(.init(&pair.value.literal));
-                        return pair.key.ref;
-                    }
-
-                    switch (pair.value.literal) {
-                        .array, .object => {
-                            try self.push(.init(&pair.value.literal));
-                            break;
-                        },
-                        .ref => |y| return y,
-                        else => {}
-                    }
-                } else self.popAssumeSafe(),
-                .ref => |x| {
-                    self.popAssumeSafe();
-                    return x;
-                },
-                else => self.popAssumeSafe(),
-            }
-        }
-        return null;
-    }
-};
-
-pub fn build(allocator: Allocator, io: std.Io, opts: BuildOpts) BuildError!BuildResult {
+pub fn load(allocator: Allocator, io: std.Io, opts: LoadOpts) LoadError!LoadResult {
     // TODO : Figure out the allocators here, do we use transient? do we use arena? page allocator?
     //        How do we deinit?
 
     // TODO : find the module file, if you can't find it, return an error.
     //        once you find it, load it. For the time being, you can ignore this.
-    var loader: ModuleBuilder = .init(allocator, io, opts);
+    var loader: Loader = .init(allocator, io, opts);
     try loader.start();
 
-    return BuildResult{ .errors = loader.errors.items };
-}
-
-test "Data Access" {
-    const t = std.testing;
-
-    var writer: std.ArrayList(u32) = .empty;
-    defer writer.deinit(t.allocator);
-
-    {
-        const value: ModuleBuilder.Output.MemberData = .{
-            .annotation_id = @fromBackingInt(1),
-            .data_type = .{ .id = 2, .nullable = true },
-            .name = 3,
-            .tag = .{ .value = 4, .style = .explicit },
-        };
-        _ = try writer.appendSlice(t.allocator, ModuleBuilder.Output.Data.payloadFromValue(&value));
-    }
-
-    const data: ModuleBuilder.Output.Data = .{ .payload = writer.items };
-    const result = data.read(ModuleBuilder.Output.MemberData, 0);
-    try t.expectEqual(@sizeOf(ModuleBuilder.Output.MemberData) / 4, result.next);
-}
-
-test "Constant Ref Iterator" {
-    const t = std.testing;
-
-    const value_int: ast.LiteralValue = .{ .number = 21 };
-    const value_string: ast.LiteralValue = .{ .string = "pragma is pancake" };
-    const value_ref: ast.LiteralValue = .{ .ref = .init("keypath", .zero) };
-
-    {
-        var it: ConstantRefIterator = .init(&value_int);
-        try t.expectEqual(null, it.next());
-    }
-
-    {
-        const value_array: ast.LiteralValue = .{
-            .array = &.{
-                .{ .literal = value_int, .range = .zero },
-                .{ .literal = value_string, .range = .zero },
-            },
-        };
-        var it: ConstantRefIterator = .init(&value_array);
-        try t.expectEqual(null, it.next());
-    }
-
-    const value_array: ast.LiteralValue = .{
-        .array = &.{
-            .{ .literal = value_int, .range = .zero },
-            .{ .literal = value_string, .range = .zero },
-            .{ .literal = value_ref, .range = .zero },
-        },
-    };
-
-    {
-        var it: ConstantRefIterator = .init(&value_array);
-        try t.expectEqual(value_ref.ref, it.next());
-        try t.expectEqual(null, it.next());
-    }
-
-    const key_ref2: ast.LiteralValue = .{ .ref = .init("key2", .zero) };
-    const key_ref4: ast.LiteralValue = .{ .ref = .init("key4", .zero) };
-    const value_object: ast.LiteralValue = .{
-        .object = &.{
-            .{ .key = .{ .string = "key1" }, .value = .{ .literal = value_int, .range = .zero } },
-            .{ .key = .{ .ref = key_ref2.ref }, .value = .{ .literal = value_string, .range = .zero } },
-            .{ .key = .{ .string = "key3" }, .value = .{ .literal = value_ref, .range = .zero } },
-            .{ .key = .{ .ref = key_ref4.ref }, .value = .{ .literal = value_ref, .range = .zero } },
-        },
-    };
-
-    {
-        var it: ConstantRefIterator = .init(&value_object);
-        try t.expectEqual(key_ref2.ref, it.next());
-        try t.expectEqual(value_ref.ref, it.next());
-        try t.expectEqual(key_ref4.ref, it.next());
-        try t.expectEqual(value_ref.ref, it.next());
-        try t.expectEqual(null, it.next());
-    }
-
-    {
-        const key_ref_arr: ast.LiteralValue = .{ .ref = .init("key_arr", .zero) };
-        const value_object2: ast.LiteralValue = .{
-            .object = &.{
-                .{ .key = .{ .string = "key1" }, .value = .{ .literal = value_array, .range = .zero } },
-                .{ .key = .{ .ref = key_ref_arr.ref }, .value = .{ .literal = value_object, .range = .zero } },
-            },
-        };
-        var it: ConstantRefIterator = .init(&value_object2);
-        try t.expectEqual(value_ref.ref, it.next());
-        try t.expectEqual(key_ref_arr.ref, it.next());
-        try t.expectEqual(key_ref2.ref, it.next());
-        try t.expectEqual(value_ref.ref, it.next());
-        try t.expectEqual(key_ref4.ref, it.next());
-        try t.expectEqual(value_ref.ref, it.next());
-        try t.expectEqual(null, it.next());
-    }
+    return LoadResult{ .errors = loader.errors.items };
 }

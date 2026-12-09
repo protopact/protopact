@@ -1,0 +1,149 @@
+//! Pragma Intermediate Representation (IR) holds writers and readers for
+//! this representation and models a module loaded from a pragma project.
+
+const std = @import("std");
+const ast = @import("../ast.zig");
+const types = @import("types.zig");
+
+const Allocator = std.mem.Allocator;
+
+pub const Symbol = struct {
+    name: types.StringId,
+    kind: types.SymbolKind,
+    annotations: types.AnnotationId,
+    data: Data.Slice,
+};
+
+pub const MemberData = struct {
+    pub const Tag = struct {
+        pub const Style = enum { assigned, explicit };
+        pub const Value = u32;
+
+        value: Value,
+        style: Style,
+    };
+
+    name: types.StringId,
+    tag: Tag,
+    data_type: types.Type.Ref,
+    annotations: types.AnnotationId,
+};
+
+pub const Data = struct {
+    payload: []const u32 = &.{},
+
+    pub const Slice = struct {
+        /// start index into the data section.
+        start: usize,
+        /// number of items to read (not an end index).
+        count: u32,
+    };
+
+    fn assertType(comptime T: type) void {
+        if (@alignOf(T) != 4) {
+            @compileError("only types with alignment of 4 bytes can be used in data section");
+        }
+    }
+
+    /// returns the number of payload blocks it takes to represent T.
+    fn blockCount(comptime T: type) usize {
+        comptime assertType(T);
+        return @sizeOf(T) / 4;
+    }
+
+    /// return a data slice that can be used to append to a payload writer for the value.
+    pub inline fn fromValue(value: anytype) []const u32 {
+        return std.mem.bytesAsSlice(u32, std.mem.asBytes(value));
+    }
+
+    pub fn readFromSlice(comptime T: type, data: []const u32, index: usize) struct { data: *const T, next: usize } {
+        const n = comptime blockCount(T);
+        return .{ .data = @ptrCast(data[index..][0..n].ptr), .next = index + n };
+    }
+
+    pub fn read(self: *const Data, comptime T: type, index: usize) struct { data: *const T, next: usize } {
+        const n = comptime blockCount(T);
+        return .{ .data = @ptrCast(self.payload[index..][0..n].ptr), .next = index + n };
+    }
+};
+
+pub const Builder = struct {
+    const MemberIndex = u32;
+
+    // transient state while building the pir
+    string_store: std.StringHashMap(types.StringId),
+    next_annotation_id: types.AnnotationId = 1,
+    next_field_tag: u32 = 1, // TODO: rename to next_field_tag
+    field_name_seen: std.StringHashMap(MemberIndex), // used by buildSymbol() to detect field name overlap.
+    // TODO: rename to field_tag_store
+    field_tag_seen: std.AutoHashMap(MemberData.Tag.Value, MemberIndex), // used for tag assignment: tag -> first assignment.
+
+    // permanent memory in the output
+    strings: std.ArrayList(u8) = .empty,
+    symbols: []Symbol = &.{},
+    data: std.ArrayList(u32) = .empty,
+    allocator_output: Allocator,
+    // annotations: []struct {} = &.{},
+
+    pub fn init(allocator_output: Allocator, allocator_scratch: Allocator) Builder {
+        return .{
+            .string_store = .init(allocator_scratch),
+            .field_name_seen = .init(allocator_scratch),
+            .field_tag_seen = .init(allocator_scratch),
+            .allocator_output = allocator_output,
+        };
+    }
+    
+    pub fn deinit(self: *Builder) void {
+        self.field_name_seen.deinit();
+        self.field_tag_seen.deinit();
+        self.string_store.deinit();
+    }
+
+    /// resets the transient states such as field tag sets, field name sets, etc.
+    pub fn reset(self: *Builder) void {
+        self.field_tag_seen.clearRetainingCapacity();
+        self.field_name_seen.clearRetainingCapacity();
+        self.next_field_tag = 1;
+    }
+
+    /// Appends to the strings section or gets the id if it is already appended.
+    pub fn reserveStringId(self: *Builder, value: []const u8) Allocator.Error!types.StringId {
+        const result = try self.string_store.getOrPut(value);
+        if (!result.found_existing) {
+            const pos = self.strings.items.len;
+            const len: u16 = @intCast(value.len);
+            try self.strings.appendSlice(self.allocator_output, std.mem.asBytes(&len));
+            try self.strings.appendSlice(self.allocator_output, value);
+            result.value_ptr.* = @intCast(pos);
+        }
+        return result.value_ptr.*;
+    }
+
+    pub inline fn reserveAnnotationId(self: *Builder, annotations: []const ast.AnnotationNode) types.AnnotationId {
+        defer self.next_annotation_id += if (annotations.len == 0) 0 else 1;
+        return if (annotations.len == 0) 0 else self.next_annotation_id;
+    }
+};
+
+test "Data Access" {
+    const t = std.testing;
+
+    var writer: std.ArrayList(u32) = .empty;
+    defer writer.deinit(t.allocator);
+
+    const value: MemberData = .{
+        .annotations = 1,
+        .data_type = .{ .id = 2, .nullable = true },
+        .name = 3,
+        .tag = .{ .value = 4, .style = .explicit },
+    };
+    _ = try writer.appendSlice(t.allocator, Data.fromValue(&value));
+    std.log.err("{any}", .{ Data.fromValue(&value) });
+    std.log.err("{any}", .{ writer.items });
+
+    const data: Data = .{ .payload = writer.items };
+    const result = data.read(MemberData, 0);
+    try t.expectEqual(value, result.data.*);
+    try t.expectEqual(@sizeOf(MemberData) / 4, result.next);
+}

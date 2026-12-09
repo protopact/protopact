@@ -1,14 +1,11 @@
 const std = @import("std");
 const parser = @import("parser.zig");
 const astcoder = @import("astcoder.zig");
-const module = @import("module.zig");
+const module = @import("module/loader.zig");
 const LineMap = @import("LineMap.zig");
 
 const Allocator = std.mem.Allocator;
 
-
-// src/module.zig:148:47: error: expected '{', found 'an identifier'
-//         const Dependency = packed struct (u48) 
 const ErrorLogger = struct {
     const FileContext = struct {
         content: []const u8,
@@ -54,7 +51,7 @@ const ErrorLogger = struct {
     fn writeSourceSpan(
         self: *const ErrorLogger,
         ctx: *const FileContext,
-        loc: module.LoadError.Location,
+        loc: module.ModuleError.Location,
         start: LineMap.Position,
     ) !void {
         // FIX: here we should handle error.OutOfRange better.
@@ -120,14 +117,14 @@ const ErrorLogger = struct {
     inline fn endLineAndWriteSourceSpan(
         self: *const ErrorLogger,
         ctx: *const FileContext,
-        loc: module.LoadError.Location,
+        loc: module.ModuleError.Location,
         start: LineMap.Position,
     ) !void {
         try self.endLine();
         try self.writeSourceSpan(ctx, loc, start);
     }
 
-    fn log(self: *ErrorLogger, load_error: module.LoadError) !void {
+    fn log(self: *ErrorLogger, load_error: module.ModuleError) !void {
         //
         // NOTE: RESUME 2. also support multilines and update cyclic dependency so that it contains the location
         //                 of the first cycle.
@@ -194,7 +191,7 @@ const ErrorLogger = struct {
                     return;
                 },
                 .unknown_member => try self.write("symbol not found"),
-                .unexpected_module_as_symbol => try self.write("expected symbol but received module/package"),
+                .unexpected_module_as_symbol => try self.write("expected symbol but found module/package"),
                 .unexpected_symbol => |x| {
                     try self.write("expected ");
                     var it = x.acceptable.iterator();
@@ -210,7 +207,7 @@ const ErrorLogger = struct {
                             try self.writer.print("`{s}`", .{ @tagName(y) });
                         }
                     }
-                    try self.writer.print(" symbols but received `{s}`", .{ @tagName(x.actual) });
+                    try self.writer.print(" symbols but found `{s}`", .{ @tagName(x.actual) });
                 },
                 .literal_too_nested => {
                     try self.write("literal is too deeply nested (>32)");
@@ -243,6 +240,27 @@ const ErrorLogger = struct {
                     try self.writeHelp("consider using nullable fields and/or avoid cyclic embeds to break the cycle");
                     return;
                 },
+                .field_tag_conflict => |x| {
+                    try self.writer.print(
+                        "field tag conflict: tag {} is already assigned to another field",
+                        .{ x.tag },
+                    );
+                    try self.endLineAndWriteSourceSpan(ctx, loc, start);
+
+                    try self.writer.print(
+                        "{s}--> first assigned at{s}: ",
+                        .{ self.colors.bold_blue, self.colors.reset },
+                    );
+
+                    const first_assignment_start = try ctx.line_map.resolveOffset(x.first_assignment_range.start);
+                    try self.endLineAndWriteSourceSpan(
+                        ctx,
+                        .{ .range = x.first_assignment_range },
+                        first_assignment_start,
+                    );
+                    try self.writeHelp("change one of the tags so they do not overlap");
+                    return;
+                },
             }
 
             try self.endLineAndWriteSourceSpan(ctx, loc, start);
@@ -253,7 +271,7 @@ const ErrorLogger = struct {
 };
 
 pub fn main(init: std.process.Init) !void {
-    const r = try module.build(init.arena.allocator(), init.io, .{ .source = .{ .module_root = "test/data/package" } });
+    const r = try module.load(init.arena.allocator(), init.io, .{ .source = .{ .root_dir = "test/data/package" } });
     const root_dir: std.Io.Dir = try std.Io.Dir.cwd().openDir(init.io, "test/data/package", .{});
 
     var buffer: [1024]u8 = undefined;
