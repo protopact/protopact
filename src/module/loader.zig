@@ -619,6 +619,8 @@ const Loader = struct {
                             std.log.err("dir read error({s}): {s}", .{ item.path, @errorName(err) });
                             return LoadError.DirListError;
                         };
+                        // TODO: we can use a better approach where we use a writer and write the file into it
+                        //       and retain the capacity to avoid dynamic heap allocations.
                         defer self.allocator_scratch.free(content);
                         try self.addFile(item.path, content);
                     } else break;
@@ -1231,7 +1233,6 @@ const Loader = struct {
         //       7. Then come back and build modules and the module editor and C API.
         //
 
-        // var tag_store: std.AutoHashMap(u16, void) = .init(self.allocator_scratch);
         // If we pre-allocate the symbols, we can use the position of the type to refer to it.
         // We can build the symbol content, then prepare package with symbols table where each symbol
         // points to an object that has a name, data_id and annotation_id. Following those keys gives you
@@ -1441,7 +1442,7 @@ const Loader = struct {
     fn start(self: *Loader) LoadError!void {
         // Phase 1: Load all of the files, insert all symbols into the symbol registry.
         //          Prepare all of the modules and register them in the module trie.
-        //          At the end of the phase, we should have a record of all modules
+        //          At the end of the phase, we should have a record of all packages
         //          and all of the symbols.
         try self.registerAllSymbols();
 
