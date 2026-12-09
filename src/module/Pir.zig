@@ -8,9 +8,9 @@ const types = @import("types.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Symbol = struct {
-    name: types.StringId,
+    name: types.StringIndex,
     kind: types.SymbolKind,
-    annotations: types.AnnotationId,
+    annotations: types.AnnotationIndex,
     data: Data.Slice,
 };
 
@@ -23,10 +23,10 @@ pub const MemberData = struct {
         style: Style,
     };
 
-    name: types.StringId,
+    name: types.StringIndex,
     tag: Tag,
     data_type: types.Type.Ref,
-    annotations: types.AnnotationId,
+    annotations: types.AnnotationIndex,
 };
 
 pub const Data = struct {
@@ -71,8 +71,8 @@ pub const Builder = struct {
     const MemberIndex = u32;
 
     // transient state while building the pir
-    string_store: std.StringHashMap(types.StringId),
-    next_annotation_id: types.AnnotationId = 1,
+    string_store: std.StringHashMap(types.StringIndex),
+    next_annotation_id: types.AnnotationIndex = 1,
     next_field_tag: u32 = 1, // TODO: rename to next_field_tag
     field_name_seen: std.StringHashMap(MemberIndex), // used by buildSymbol() to detect field name overlap.
     // TODO: rename to field_tag_store
@@ -108,7 +108,7 @@ pub const Builder = struct {
     }
 
     /// Appends to the strings section or gets the id if it is already appended.
-    pub fn reserveStringId(self: *Builder, value: []const u8) Allocator.Error!types.StringId {
+    pub fn reserveStringId(self: *Builder, value: []const u8) Allocator.Error!types.StringIndex {
         const result = try self.string_store.getOrPut(value);
         if (!result.found_existing) {
             const pos = self.strings.items.len;
@@ -120,7 +120,7 @@ pub const Builder = struct {
         return result.value_ptr.*;
     }
 
-    pub inline fn reserveAnnotationId(self: *Builder, annotations: []const ast.AnnotationNode) types.AnnotationId {
+    pub inline fn reserveAnnotationId(self: *Builder, annotations: []const ast.AnnotationNode) types.AnnotationIndex {
         defer self.next_annotation_id += if (annotations.len == 0) 0 else 1;
         return if (annotations.len == 0) 0 else self.next_annotation_id;
     }
@@ -134,7 +134,7 @@ test "Data Access" {
 
     const value: MemberData = .{
         .annotations = 1,
-        .data_type = .{ .id = 2, .nullable = true },
+        .data_type = .{ .index = 2, .nullable = true },
         .name = 3,
         .tag = .{ .value = 4, .style = .explicit },
     };

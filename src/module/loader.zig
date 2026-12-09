@@ -10,11 +10,11 @@ const ConstantRefIterator = @import("ConstantRefIterator.zig");
 const Allocator = std.mem.Allocator;
 
 const SymbolKind = types.SymbolKind;
-const SymbolId = types.SymbolId;
-const TypeId = types.TypeId;
-const PackageId = types.PackageId;
-const AnnotationId = types.AnnotationId;
-const StringId = types.StringId;
+const SymbolIndex = types.SymbolIndex;
+const TypeIndex = types.TypeIndex;
+const PackageIndex = types.PackageIndex;
+const AnnotationIndex = types.AnnotationIndex;
+const StringIndex = types.StringIndex;
 const Type = types.Type;
 
 // VirtualSourceLoader is an abstraction to allow iteration over
@@ -96,7 +96,7 @@ pub const ModuleError = struct {
         field_tag_conflict: struct {
             tag: u32,
             first_assignment_range: ast.Range, // field or embed that contains this explicit assignment
-            symbol_id: types.SymbolId,
+            symbol_id: types.SymbolIndex,
         },
     };
 
@@ -135,7 +135,7 @@ const SymbolDependencies = struct {
     const Dependency = packed struct (u48) {
         source_member_index: MemberIndex,
         strong: bool,
-        symbol_id: SymbolId,
+        symbol_id: SymbolIndex,
     };
 
     const Compare = struct {
@@ -164,7 +164,7 @@ const SymbolDependencies = struct {
         return @intCast(self.symbols.items.len - 1);
     }
 
-    fn getDependencies(self: *const SymbolDependencies, symbol_id: SymbolId) []const Dependency {
+    fn getDependencies(self: *const SymbolDependencies, symbol_id: SymbolIndex) []const Dependency {
         std.debug.assert(symbol_id < self.symbolCount());
         const index_start = self.symbols.items[@intCast(symbol_id)];
         const index_end = self.symbols.items[@intCast(symbol_id + 1)];
@@ -190,13 +190,13 @@ const TypeArray = struct {
         self.map.putAssumeCapacity(key, {});
     }
 
-    fn addType(self: *TypeArray, allocator: Allocator, key: Type) Allocator.Error!TypeId {
+    fn addType(self: *TypeArray, allocator: Allocator, key: Type) Allocator.Error!TypeIndex {
         const result = try self.map.getOrPut(allocator, key);
-        return @intCast(result.index);
+        return @fromBackingInt(@intCast(result.index));
     }
 
-    fn getTypeAssumeSafe(self: *const TypeArray, type_id: TypeId) Type {
-        return self.map.keys()[type_id];
+    fn getTypeAssumeSafe(self: *const TypeArray, type_index: TypeIndex) Type {
+        return self.map.keys()[@backingInt(type_index)];
     }
 };
 
@@ -280,7 +280,7 @@ const Symbol = struct {
 };
 
 const SymbolKey = struct {
-    module_id: PackageId,
+    module_id: PackageIndex,
     name: []const u8,
 
     const Context = struct {
@@ -310,12 +310,12 @@ const StringContext = struct {
 };
 
 const Node = struct {
-    id: PackageId,
+    id: PackageIndex,
     name: []const u8,
     parent: ?*Node,
     first_child: ?*Node,
     next_sibling: ?*Node,
-    symbols: std.ArrayList(SymbolId),
+    symbols: std.ArrayList(SymbolIndex),
     documentation: ?[]const u8,
     // TODO: I should register the annotations here as well.
 
@@ -342,7 +342,7 @@ const Loader = struct {
     symbols: std.ArrayList(Symbol) = .empty,
     symbols_cache: std.HashMapUnmanaged(SymbolKey, u32, SymbolKey.Context, 80) = .empty,
     modules: Node = std.mem.zeroes(Node), // root module is always available!
-    next_module_id: PackageId = 1,
+    next_module_id: PackageIndex = 1,
     files: std.ArrayList(File) = .empty,
     types: TypeArray = .{},
 
@@ -417,7 +417,7 @@ const Loader = struct {
         symbol_ptr.file_index = file_index;
         symbol_ptr.module = module;
 
-        const symbol_id: SymbolId = @intCast(self.symbols.items.len - 1);
+        const symbol_id: SymbolIndex = @intCast(self.symbols.items.len - 1);
         result.value_ptr.* = symbol_id;
         try module.symbols.append(self.allocator_transient, symbol_id);
         return .{ .symbol = symbol_ptr, .found_existing = false };
@@ -462,7 +462,7 @@ const Loader = struct {
         symbol: *Symbol,
         keypath: ast.KeyPath,
         comptime opts: SymbolResolutionOpts,
-    ) Allocator.Error!?SymbolId {
+    ) Allocator.Error!?SymbolIndex {
         //
         // Need to resolve a keypath relative to symbol.
         // If keypath is made up of a single segment, then look into the symbol's module to resolve
@@ -476,7 +476,7 @@ const Loader = struct {
         const util = struct {
             inline fn err(
                 s: *Loader, file: *const File, details: ModuleError.Details, range: ast.Range
-            ) Allocator.Error!?SymbolId {
+            ) Allocator.Error!?SymbolIndex {
                 try s.addError(.{
                     .details = details,
                     .path = file.path,
@@ -486,8 +486,8 @@ const Loader = struct {
             }
 
             inline fn ensureKind(
-                s: *Loader, file: *const File, symbol_id: SymbolId, range: ast.Range
-            ) Allocator.Error!?SymbolId {
+                s: *Loader, file: *const File, symbol_id: SymbolIndex, range: ast.Range
+            ) Allocator.Error!?SymbolIndex {
                 const target: *const Symbol = &s.symbols.items[symbol_id];
                 const actual_kind = target.decl.kind();
                 if (!opts.accepted_kinds.contains(actual_kind)) {
@@ -499,7 +499,7 @@ const Loader = struct {
                 return symbol_id;
             }
 
-            inline fn findSymbol(s: *Loader, items: []const SymbolId, name: []const u8) ?SymbolId {
+            inline fn findSymbol(s: *Loader, items: []const SymbolIndex, name: []const u8) ?SymbolIndex {
                 for (items) |id| if (std.mem.eql(u8, s.symbols.items[id].name, name)) {
                     return id;
                 };
@@ -720,7 +720,7 @@ const Loader = struct {
             switch (field_type.value.kind) {
                 .name => |x| return self.resolveTypePtr(x, strong and !field_type.value.nullable, field_type.value.nullable),
                 .map => |x| {
-                    const type_id = try self.builder.types.addType(
+                    const type_index = try self.builder.types.addType(
                         self.builder.allocator_transient,
                         .{
                             .map = .{
@@ -729,17 +729,17 @@ const Loader = struct {
                             }
                         },
                     );
-                    return .{ .id = type_id, .nullable = field_type.value.nullable };
+                    return .{ .index = type_index, .nullable = field_type.value.nullable };
                 },
                 .list => |x| {
-                    const type_id = try self.builder.types.addType(
+                    const type_index = try self.builder.types.addType(
                         self.builder.allocator_transient,
                         .{ .list = try self.resolveTypePtr(x, false, false) },
                     );
-                    return .{ .id = type_id, .nullable = field_type.value.nullable };
+                    return .{ .index = type_index, .nullable = field_type.value.nullable };
                 },
                 .oneof => @panic("this is not supported because we are going to change it"),
-                .invalid => return .{ .id = Type.ids.unknown, .nullable = false },
+                .invalid => return .{ .index = TypeIndex.unknown, .nullable = false },
             }
         }
 
@@ -747,12 +747,12 @@ const Loader = struct {
             self: *TypeInterner, field_type_ptr: ast.Field.TypePtr, strong: bool, nullable: bool
         ) Allocator.Error!Type.Ref {
             switch (field_type_ptr) {
-                .ref => |keypath| return .{ .id = try self.resolveKeyPath(keypath, strong), .nullable = nullable },
+                .ref => |keypath| return .{ .index = try self.resolveKeyPath(keypath, strong), .nullable = nullable },
                 .ptr => |ptr| return self.resolveType(&self.document.field_types[ptr], strong),
             }
         }
 
-        fn resolveKeyPath(self: *TypeInterner, keypath: ast.KeyPath, strong: bool) Allocator.Error!TypeId {
+        fn resolveKeyPath(self: *TypeInterner, keypath: ast.KeyPath, strong: bool) Allocator.Error!TypeIndex {
             const resolution_opts: SymbolResolutionOpts = comptime .{
                 .accepted_kinds = .initMany(&.{ .@"struct", .@"enum" })
             };
@@ -763,40 +763,40 @@ const Loader = struct {
                 // starts with i? starts with u? starts with f?
                 switch (keypath.content[0]) {
                     'i' => if (std.fmt.parseInt(u8, keypath.content[1..], 10)) |value| switch (value) {
-                        8 => return Type.ids.int8,
-                        16 => return Type.ids.int16,
-                        32 => return Type.ids.int32,
-                        64 => return Type.ids.int64,
+                        8 => return TypeIndex.int8,
+                        16 => return TypeIndex.int16,
+                        32 => return TypeIndex.int32,
+                        64 => return TypeIndex.int64,
                         else => return self.builder.types.addType(
                             self.builder.allocator_transient,
                             .{ .primitive = .{ .integer = .{ .bits = value, .signed = true } } },
                         )
                     } else |_| {},
                     'u' => if (std.fmt.parseInt(u8, keypath.content[1..], 10)) |value| switch (value) {
-                        8 => return Type.ids.uint8,
-                        16 => return Type.ids.uint16,
-                        32 => return Type.ids.uint32,
-                        64 => return Type.ids.uint64,
+                        8 => return TypeIndex.uint8,
+                        16 => return TypeIndex.uint16,
+                        32 => return TypeIndex.uint32,
+                        64 => return TypeIndex.uint64,
                         else => return self.builder.types.addType(
                             self.builder.allocator_transient,
                             .{ .primitive = .{ .integer = .{ .bits = value, .signed = false } } },
                         )
                     } else |_| {},
                     'f' => if (std.fmt.parseInt(u8, keypath.content[1..], 10)) |value| switch (value) {
-                        16 => return Type.ids.float16,
-                        32 => return Type.ids.float32,
-                        64 => return Type.ids.float64,
+                        16 => return TypeIndex.float16,
+                        32 => return TypeIndex.float32,
+                        64 => return TypeIndex.float64,
                         else => {},
                     } else |_| {},
                     's' => if (keypath.content.len == 6 and std.mem.eql(u8, keypath.content, "string")) {
-                        return Type.ids.string;
+                        return TypeIndex.string;
                     },
                     'b' => {
                         if (keypath.content.len == 4 and std.mem.eql(u8, keypath.content, "bool")) {
-                            return Type.ids.boolean;
+                            return TypeIndex.boolean;
                         }
                         if (keypath.content.len == 5 and std.mem.eql(u8, keypath.content, "bytes")) {
-                            return Type.ids.bytes;
+                            return TypeIndex.bytes;
                         }
                     },
                     else => {},
@@ -804,7 +804,7 @@ const Loader = struct {
             }
 
             const id = try self.builder.resolveSymbolAtKeyPath(self.symbol, keypath, resolution_opts) orelse
-                return Type.ids.unknown;
+                return TypeIndex.unknown;
             try self.builder.dependencies.targets.append(
                 self.builder.allocator_transient,
                 .{ .symbol_id = id, .strong = strong, .source_member_index = self.index_member },
@@ -827,30 +827,30 @@ const Loader = struct {
 
         const resolution_opts: SymbolResolutionOpts = comptime .{ .accepted_kinds = .initOne(.@"struct") };
 
-        for (x.members, 0..) |member, idx| switch (member) {
+        for (x.members, 0..) |member, index| switch (member) {
             .embed => |y| if (try self.resolveSymbolAtKeyPath(symbol, y, resolution_opts)) |id| {
                 try self.dependencies.targets.append(
                     self.allocator_transient,
-                    .{ .symbol_id = id, .strong = true, .source_member_index = @fromBackingInt(@intCast(idx)) }
+                    .{ .symbol_id = id, .strong = true, .source_member_index = @fromBackingInt(@intCast(index)) }
                 );
-                symbol.members[idx] = .{
+                symbol.members[index] = .{
                     .ref = .{
-                        .id = try self.types.addType(self.allocator_transient, .{ .named = id }),
+                        .index = try self.types.addType(self.allocator_transient, .{ .named = id }),
                         .nullable = false,
                     },
                     .layout = .inlined,
                 };
             } else {
-                symbol.members[idx] = .{ .ref = .{ .id = 0, .nullable = false }, .layout = .skip };
+                symbol.members[index] = .{ .ref = .{ .index = .unknown, .nullable = false }, .layout = .skip };
             },
             .field => |y| {
                 var interner: TypeInterner = .{
                     .symbol = symbol,
                     .builder = self,
                     .document = document,
-                    .index_member = @fromBackingInt(@intCast(idx)),
+                    .index_member = @fromBackingInt(@intCast(index)),
                 };
-                symbol.members[idx] = .{
+                symbol.members[index] = .{
                     .ref = try interner.resolveType(&y.data_type, true),
                     .layout = .inlined,
                 };
@@ -920,7 +920,6 @@ const Loader = struct {
         try self.dependencies.targets.ensureTotalCapacity(self.allocator_transient, self.symbols.items.len / 2);
 
         // Insert reserved primitives.
-        // TODO: consider using an enum for TypeId with some ids as enum values.
         try self.types.map.ensureTotalCapacity(self.allocator_transient, 128);
         self.types.putAssumeCapacity(.unknown);
         self.types.putAssumeCapacity(.{ .primitive = .string });
@@ -971,7 +970,7 @@ const Loader = struct {
         };
         const Frame = struct {
             // symbol id that needs to get looked at.
-            symbol_id: SymbolId,
+            symbol_id: SymbolIndex,
 
             // remaining list of dependencies.
             dependencies: []const SymbolDependencies.Dependency,
@@ -979,13 +978,13 @@ const Loader = struct {
 
         dependencies: *const SymbolDependencies,
         states: []State,
-        stack: std.ArrayList(SymbolId),
+        stack: std.ArrayList(SymbolIndex),
         scc_of: []Index, // scc for any given symbol by id.
         next_index: Index = 0,
         frames: std.ArrayList(Frame),
-        current_symbol_id: SymbolId = 0,
+        current_symbol_id: SymbolIndex = 0,
         current_scc_id: Index = 0,
-        members: std.ArrayList(SymbolId) = .empty,
+        members: std.ArrayList(SymbolIndex) = .empty,
 
         fn init(allocator: Allocator, dependencies: *const SymbolDependencies) Allocator.Error!SymbolCycleIterator {
             const states = try allocator.alloc(State, dependencies.symbols.items.len-1); // FIX: good doc here.
@@ -1008,7 +1007,7 @@ const Loader = struct {
             allocator.free(self.scc_of);
         }
 
-        fn pushFrame(self: *SymbolCycleIterator, allocator: Allocator, symbol_id: SymbolId) Allocator.Error!void {
+        fn pushFrame(self: *SymbolCycleIterator, allocator: Allocator, symbol_id: SymbolIndex) Allocator.Error!void {
             const next_frame = try self.frames.addOne(allocator);
             next_frame.symbol_id = symbol_id;
             next_frame.dependencies = self.dependencies.getDependencies(symbol_id);
@@ -1027,7 +1026,7 @@ const Loader = struct {
             
             while (frame.dependencies.len != 0) {
                 // process
-                const symbol_id_dep: SymbolId = frame.dependencies[0].symbol_id;
+                const symbol_id_dep: SymbolIndex = frame.dependencies[0].symbol_id;
 
                 // Find the next dependency.
                 var skip: usize = 1;
@@ -1047,7 +1046,7 @@ const Loader = struct {
                 }
             }
 
-            const frame_symbol_id: SymbolId = frame.symbol_id;
+            const frame_symbol_id: SymbolIndex = frame.symbol_id;
             _ = self.frames.pop();
             if (self.frames.lastPtr()) |parent_frame| {
                 const parent_state: *State = &self.states[parent_frame.symbol_id];
@@ -1057,7 +1056,7 @@ const Loader = struct {
             // Perhaps check if there is a parent frame and if there is, update its low value!
             if (state.low_value == state.discovery_index) {
                 while (true) {
-                    const front: SymbolId = self.stack.pop() orelse @panic("Popped every element without reaching root");
+                    const front: SymbolIndex = self.stack.pop() orelse @panic("Popped every element without reaching root");
                     self.states[front].on_stack = false;
 
                     try self.members.append(allocator, front);
@@ -1072,7 +1071,7 @@ const Loader = struct {
         }
 
         /// Returns the next cycle if any is available.
-        fn next(self: *SymbolCycleIterator, allocator: Allocator) Allocator.Error!?[]const SymbolId {
+        fn next(self: *SymbolCycleIterator, allocator: Allocator) Allocator.Error!?[]const SymbolIndex {
             self.members.items.len = 0;
             while (true) {
                 // First drain the frames!
@@ -1110,11 +1109,11 @@ const Loader = struct {
 
         const Context = struct {
             builder: *Loader,
-            cycle: []const SymbolId,
+            cycle: []const SymbolIndex,
             visited: []u16,
             stack: std.ArrayList(u16),
 
-            fn addCycleError(it: *@This(), symbol_id: SymbolId, dep: *const SymbolDependencies.Dependency) Allocator.Error!void {
+            fn addCycleError(it: *@This(), symbol_id: SymbolIndex, dep: *const SymbolDependencies.Dependency) Allocator.Error!void {
                 const symbol: *const Symbol = &it.builder.symbols.items[symbol_id];
                 const file: *const File = &it.builder.files.items[symbol.file_index];
                 if (dep.source_member_index.unwrap()) |index_member| {
@@ -1127,7 +1126,7 @@ const Loader = struct {
                     it.stack.items.len,
                 );
                 for (it.stack.items, 0..) |stack_index, error_index| {
-                    const id: SymbolId = it.cycle[stack_index];
+                    const id: SymbolIndex = it.cycle[stack_index];
                     const dep_symbol: *const Symbol = &it.builder.symbols.items[id];
                     const dep_file: *const File = &it.builder.files.items[dep_symbol.file_index];
                     const range: ast.Range = blk: {
@@ -1159,11 +1158,11 @@ const Loader = struct {
                 it.stack.appendAssumeCapacity(index);
                 defer it.stack.items.len -= 1;
 
-                const symbol_id: SymbolId = it.cycle[index];
+                const symbol_id: SymbolIndex = it.cycle[index];
                 const deps = it.builder.dependencies.getDependencies(symbol_id);
                 it.visited[index] = gen;
                 for (deps) |dep| {
-                    const index_next = std.mem.findScalar(SymbolId, it.cycle, dep.symbol_id) orelse continue;
+                    const index_next = std.mem.findScalar(SymbolIndex, it.cycle, dep.symbol_id) orelse continue;
                     if (!dep.strong) {
                         if (dep.source_member_index.unwrap()) |index_member| {
                             it.builder.symbols.items[symbol_id].members[index_member].layout = .indirect;
@@ -1224,7 +1223,7 @@ const Loader = struct {
         }
     }
 
-    fn buildSymbol(self: *Loader, symbol_id: SymbolId) LoadError!void {
+    fn buildSymbol(self: *Loader, symbol_id: SymbolIndex) LoadError!void {
         // NOTE: RESUME here.
         //       1. Here we want to completely build the symbol aside from the annotations.
         //       2. Then we build the annotations, the structs are all ready we go to the final phase.
@@ -1249,7 +1248,7 @@ const Loader = struct {
 
         const util = struct {
             fn handleExplicitTag(
-                builder: *Loader, id: SymbolId, tag: u32, member_index: u32, range: ast.Range
+                builder: *Loader, id: SymbolIndex, tag: u32, member_index: u32, range: ast.Range
             ) Allocator.Error!Pir.MemberData.Tag {
                 const symbol: *const Symbol = &builder.symbols.items[id];
                 const def: *const ast.Struct = symbol.decl.struct_def;
@@ -1293,7 +1292,7 @@ const Loader = struct {
             fn iterateEmbedFields(
                 builder: *Loader,
                 ctx: anytype,
-                parent_symbol_id: SymbolId,
+                parent_symbol_id: SymbolIndex,
                 member_index: u32,
                 comptime cb: fn (*Loader, @TypeOf(ctx), *const Pir.MemberData, u32) Allocator.Error!void
             ) !u32 {
@@ -1301,8 +1300,8 @@ const Loader = struct {
                 if (parent_symbol.members[member_index].layout == .skip) {
                     return 0;
                 }
-                const type_id: TypeId = parent_symbol.members[member_index].ref.id;
-                switch (builder.types.getTypeAssumeSafe(type_id)) {
+                const type_index: TypeIndex = parent_symbol.members[member_index].ref.index;
+                switch (builder.types.getTypeAssumeSafe(type_index)) {
                     .unknown => {},
                     .named => |id| {
                         const embed_symbol: *const Pir.Symbol = &builder.pir_builder.symbols[id];
@@ -1372,7 +1371,7 @@ const Loader = struct {
                     .embed => |e| {
                         const CallbackContext = struct {
                             embed: ast.KeyPath,
-                            symbol_id: SymbolId,
+                            symbol_id: SymbolIndex,
                         };
 
                         const cb = struct {
