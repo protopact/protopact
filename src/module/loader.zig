@@ -54,7 +54,7 @@ pub const LoadOpts = struct {
         /// Module building and merging files into the module is still handled automatically.
         virtual_source: VirtualSourceLoader,
     },
-    allocator_transient: ?Allocator = null,
+    allocator_scratch: ?Allocator = null,
 };
 
 pub const ModuleError = struct {
@@ -334,7 +334,7 @@ const Node = struct {
 const Loader = struct {
     io: std.Io,
     allocator_output: Allocator,
-    allocator_transient: Allocator,
+    allocator_scratch: Allocator,
     opts: LoadOpts,
 
     errors: std.ArrayList(ModuleError) = .empty,
@@ -353,10 +353,10 @@ const Loader = struct {
     // TODO: add import not used errors
 
     fn init(allocator: Allocator, io: std.Io, opts: LoadOpts) Loader {
-        const allocator_scratch: Allocator = opts.allocator_transient orelse allocator;
+        const allocator_scratch: Allocator = opts.allocator_scratch orelse allocator;
         return .{
             .allocator_output = allocator,
-            .allocator_transient = allocator_scratch,
+            .allocator_scratch = allocator_scratch,
             .io = io,
             .opts = opts,
             .pir_builder = .init(allocator, allocator_scratch),
@@ -378,7 +378,7 @@ const Loader = struct {
         // TODO: Make sure we return an error on conflict
         // First make sure the symbol is not already registered.
         const result = try self.symbols_cache.getOrPut(
-            self.allocator_transient,
+            self.allocator_scratch,
             SymbolKey{ .module_id = module.id, .name = name },
         );
         if (result.found_existing) {
@@ -406,7 +406,7 @@ const Loader = struct {
         }
 
         // Allocate the symbol and insert it to the module.
-        const symbol_ptr: *Symbol = try self.symbols.addOne(self.allocator_transient);
+        const symbol_ptr: *Symbol = try self.symbols.addOne(self.allocator_scratch);
         symbol_ptr.name = name;
         symbol_ptr.decl = decl;
         symbol_ptr.file_index = file_index;
@@ -414,12 +414,12 @@ const Loader = struct {
 
         const symbol_id: SymbolIndex = @intCast(self.symbols.items.len - 1);
         result.value_ptr.* = symbol_id;
-        try module.symbols.append(self.allocator_transient, symbol_id);
+        try module.symbols.append(self.allocator_scratch, symbol_id);
         return .{ .symbol = symbol_ptr, .found_existing = false };
     }
 
     inline fn createModule(self: *Loader, name: []const u8) Allocator.Error!*Node {
-        var new_node: *Node = try self.allocator_transient.create(Node);
+        var new_node: *Node = try self.allocator_scratch.create(Node);
         new_node.* = std.mem.zeroes(Node);
         new_node.name = name;
         new_node.id = self.next_module_id;
@@ -551,7 +551,7 @@ const Loader = struct {
     }
 
     inline fn addError(self: *Loader, err: ModuleError) Allocator.Error!void {
-        try self.errors.append(self.allocator_transient, err);
+        try self.errors.append(self.allocator_scratch, err);
     }
 
     // Create module nodes in the trie for the given source file path.
@@ -595,7 +595,7 @@ const Loader = struct {
                     std.log.err("dir read error: {s}", .{ @errorName(err) });
                     return LoadError.DirListError;
                 };
-                var it = try dir.walk(self.allocator_transient);
+                var it = try dir.walk(self.allocator_scratch);
                 defer it.deinit();
                 while (true) {
                     const entry = it.next(self.io) catch |err| {
@@ -613,13 +613,13 @@ const Loader = struct {
                         const content = dir.readFileAlloc(
                             self.io,
                             item.path,
-                            self.allocator_transient,
+                            self.allocator_scratch,
                             .unlimited,
                         ) catch |err| {
                             std.log.err("dir read error({s}): {s}", .{ item.path, @errorName(err) });
                             return LoadError.DirListError;
                         };
-                        defer self.allocator_transient.free(content);
+                        defer self.allocator_scratch.free(content);
                         try self.addFile(item.path, content);
                     } else break;
                 }
@@ -637,7 +637,7 @@ const Loader = struct {
 
     fn resolveImports(self: *Loader) LoadError!void {
         // Store used for duplication checks. Maps the first definition to its range.
-        var store: std.StringHashMap(ast.Range) = .init(self.allocator_transient);
+        var store: std.StringHashMap(ast.Range) = .init(self.allocator_scratch);
         defer store.deinit();
 
         for (self.files.items) |*file| {
@@ -683,7 +683,7 @@ const Loader = struct {
                     });
                     continue;
                 }
-                const import = try file.imports.addOne(self.allocator_transient);
+                const import = try file.imports.addOne(self.allocator_scratch);
                 import.name = name;
                 import.module = node;
                 import.used = false;
@@ -716,7 +716,7 @@ const Loader = struct {
                 .name => |x| return self.resolveTypePtr(x, strong and !field_type.value.nullable, field_type.value.nullable),
                 .map => |x| {
                     const type_index = try self.builder.types.addType(
-                        self.builder.allocator_transient,
+                        self.builder.allocator_scratch,
                         .{
                             .map = .{
                                 .key = try self.resolveKeyPath(x.key, false),
@@ -728,7 +728,7 @@ const Loader = struct {
                 },
                 .list => |x| {
                     const type_index = try self.builder.types.addType(
-                        self.builder.allocator_transient,
+                        self.builder.allocator_scratch,
                         .{ .list = try self.resolveTypePtr(x, false, false) },
                     );
                     return .{ .index = type_index, .nullable = field_type.value.nullable };
@@ -763,7 +763,7 @@ const Loader = struct {
                         32 => return TypeIndex.int32,
                         64 => return TypeIndex.int64,
                         else => return self.builder.types.addType(
-                            self.builder.allocator_transient,
+                            self.builder.allocator_scratch,
                             .{ .primitive = .{ .integer = .{ .bits = value, .signed = true } } },
                         )
                     } else |_| {},
@@ -773,7 +773,7 @@ const Loader = struct {
                         32 => return TypeIndex.uint32,
                         64 => return TypeIndex.uint64,
                         else => return self.builder.types.addType(
-                            self.builder.allocator_transient,
+                            self.builder.allocator_scratch,
                             .{ .primitive = .{ .integer = .{ .bits = value, .signed = false } } },
                         )
                     } else |_| {},
@@ -801,10 +801,10 @@ const Loader = struct {
             const id = try self.builder.resolveSymbolAtKeyPath(self.symbol, keypath, resolution_opts) orelse
                 return TypeIndex.unknown;
             try self.builder.dependencies.targets.append(
-                self.builder.allocator_transient,
+                self.builder.allocator_scratch,
                 .{ .symbol_id = id, .strong = strong, .source_member_index = self.index_member },
             );
-            return self.builder.types.addType(self.builder.allocator_transient, .{ .named = id });
+            return self.builder.types.addType(self.builder.allocator_scratch, .{ .named = id });
         }
     };
 
@@ -818,19 +818,19 @@ const Loader = struct {
             return;
         }
 
-        symbol.members = try self.allocator_transient.alloc(Symbol.Member, x.members.len);
+        symbol.members = try self.allocator_scratch.alloc(Symbol.Member, x.members.len);
 
         const resolution_opts: SymbolResolutionOpts = comptime .{ .accepted_kinds = .initOne(.@"struct") };
 
         for (x.members, 0..) |member, index| switch (member) {
             .embed => |y| if (try self.resolveSymbolAtKeyPath(symbol, y, resolution_opts)) |id| {
                 try self.dependencies.targets.append(
-                    self.allocator_transient,
+                    self.allocator_scratch,
                     .{ .symbol_id = id, .strong = true, .source_member_index = @fromBackingInt(@intCast(index)) }
                 );
                 symbol.members[index] = .{
                     .ref = .{
-                        .index = try self.types.addType(self.allocator_transient, .{ .named = id }),
+                        .index = try self.types.addType(self.allocator_scratch, .{ .named = id }),
                         .nullable = false,
                     },
                     .layout = .inlined,
@@ -876,7 +876,7 @@ const Loader = struct {
 
             if (try self.resolveSymbolAtKeyPath(symbol, value, resolution_opts)) |id| {
                 try self.dependencies.targets.append(
-                    self.allocator_transient,
+                    self.allocator_scratch,
                     .{ .symbol_id = id, .strong = true, .source_member_index = .none },
                 );
             }
@@ -893,7 +893,7 @@ const Loader = struct {
             inline for (args) |z| if (z) |arg| {
                 if (try self.resolveSymbolAtKeyPath(symbol, arg.name, resolution_opts)) |id| {
                     try self.dependencies.targets.append(
-                        self.allocator_transient,
+                        self.allocator_scratch,
                         .{ .symbol_id = id, .strong = false, .source_member_index = .none },
                     );
                 }
@@ -911,11 +911,11 @@ const Loader = struct {
         // adjacency data vector to ensure we don't allocate too
         // frequently.
         // TODO: Maybe we should be a bit more eager in case we have minted types?
-        try self.dependencies.symbols.resize(self.allocator_transient, self.symbols.items.len + 1);
-        try self.dependencies.targets.ensureTotalCapacity(self.allocator_transient, self.symbols.items.len / 2);
+        try self.dependencies.symbols.resize(self.allocator_scratch, self.symbols.items.len + 1);
+        try self.dependencies.targets.ensureTotalCapacity(self.allocator_scratch, self.symbols.items.len / 2);
 
         // Insert reserved primitives.
-        try self.types.map.ensureTotalCapacity(self.allocator_transient, 128);
+        try self.types.map.ensureTotalCapacity(self.allocator_scratch, 128);
         self.types.putAssumeCapacity(.unknown);
         self.types.putAssumeCapacity(.{ .primitive = .string });
         self.types.putAssumeCapacity(.{ .primitive = .boolean });
@@ -1182,22 +1182,22 @@ const Loader = struct {
         defer self.pir_builder.deinit();
 
         // Prepare tarjan iterator
-        var tarjan: SymbolCycleIterator = try .init(self.allocator_transient, &self.dependencies);
+        var tarjan: SymbolCycleIterator = try .init(self.allocator_scratch, &self.dependencies);
 
         const initial_size: usize = 64;
-        var memory: []u16 = try self.allocator_transient.alloc(u16,initial_size * 2);
-        defer self.allocator_transient.free(memory);
+        var memory: []u16 = try self.allocator_scratch.alloc(u16,initial_size * 2);
+        defer self.allocator_scratch.free(memory);
 
         var visited: []u16 = memory[0..initial_size];
         var stack: []u16 = memory[initial_size..];
 
-        while (try tarjan.next(self.allocator_transient)) |symbols| {
+        while (try tarjan.next(self.allocator_scratch)) |symbols| {
             if (symbols.len >= std.math.maxInt(u16)) {
                 // FIX: Create an error for this and stop the world because we can't really process this.
             }
 
             if (visited.len < symbols.len) {
-                memory = try self.allocator_transient.realloc(memory, symbols.len * 2);
+                memory = try self.allocator_scratch.realloc(memory, symbols.len * 2);
                 visited = memory[0..symbols.len];
                 stack = memory[symbols.len..];
             }
@@ -1231,7 +1231,7 @@ const Loader = struct {
         //       7. Then come back and build modules and the module editor and C API.
         //
 
-        // var tag_store: std.AutoHashMap(u16, void) = .init(self.allocator_transient);
+        // var tag_store: std.AutoHashMap(u16, void) = .init(self.allocator_scratch);
         // If we pre-allocate the symbols, we can use the position of the type to refer to it.
         // We can build the symbol content, then prepare package with symbols table where each symbol
         // points to an object that has a name, data_id and annotation_id. Following those keys gives you
@@ -1459,7 +1459,7 @@ const Loader = struct {
     // Add a file in the module trie.
     // The file gets parsed, all of its symbols registered in the module trie and the symbol registry.
     fn addFile(self: *Loader, path: []const u8, content: []const u8) LoadError!void {
-        const result = parser.parse(self.allocator_transient, content, .{}) catch |err| switch (err) {
+        const result = parser.parse(self.allocator_scratch, content, .{}) catch |err| switch (err) {
             error.InvalidUtf8 => {
                 try self.addError(.{ .path = path, .location = null, .details = .invalid_utf8 });
                 return;
@@ -1467,8 +1467,8 @@ const Loader = struct {
             error.OutOfMemory => |e| return e,
         };
 
-        const file = try self.files.addOne(self.allocator_transient);
-        file.path = try self.allocator_transient.dupe(u8, path);
+        const file = try self.files.addOne(self.allocator_scratch);
+        file.path = try self.allocator_scratch.dupe(u8, path);
         file.document = result.document;
         file.bare_import = null;
         file.imports = .empty;
