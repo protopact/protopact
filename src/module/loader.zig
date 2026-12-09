@@ -341,8 +341,8 @@ const Loader = struct {
 
     symbols: std.ArrayList(Symbol) = .empty,
     symbols_cache: std.HashMapUnmanaged(SymbolKey, u32, SymbolKey.Context, 80) = .empty,
-    modules: Node = std.mem.zeroes(Node), // root module is always available!
-    next_module_id: PackageIndex = 1,
+    packages: Node = std.mem.zeroes(Node), // root module is always available!
+    next_package_id: PackageIndex = 1,
     files: std.ArrayList(File) = .empty,
     types: TypeArray = .{},
 
@@ -422,15 +422,15 @@ const Loader = struct {
         var new_node: *Node = try self.allocator_scratch.create(Node);
         new_node.* = std.mem.zeroes(Node);
         new_node.name = name;
-        new_node.id = self.next_module_id;
-        self.next_module_id += 1;
+        new_node.id = self.next_package_id;
+        self.next_package_id += 1;
         return new_node;
     }
 
     fn resolveModule(self: *Loader, module_path: []const u8) ?*Node {
         std.debug.assert(module_path.len != 0);
 
-        var cursor: *Node = &self.modules;
+        var cursor: *Node = &self.packages;
         var it = std.Io.Dir.path.componentIterator(module_path);
         while (it.next()) |segment| {
             cursor = cursor.first_child orelse return null;
@@ -559,7 +559,7 @@ const Loader = struct {
         // TODO: the name of the module has to get sanitized?
         const module_path = filepath[0..std.mem.lastIndexOfScalar(u8, filepath, '/') orelse filepath.len];
         var it = std.Io.Dir.path.componentIterator(module_path);
-        var cursor: *Node = &self.modules;
+        var cursor: *Node = &self.packages;
         while (it.next()) |segment| {
             // Find the segment and if it does not exist, create it!
             cursor = cursor.first_child orelse {
