@@ -73,9 +73,8 @@ pub const Builder = struct {
     // transient state while building the pir
     string_store: std.StringHashMap(types.StringIndex),
     next_annotation_id: types.AnnotationIndex = 1,
-    next_field_tag: u32 = 1, // TODO: rename to next_field_tag
+    next_field_tag: u32 = 1,
     field_name_seen: std.StringHashMap(MemberIndex), // used by buildSymbol() to detect field name overlap.
-    // TODO: rename to field_tag_store
     field_tag_seen: std.AutoHashMap(MemberData.Tag.Value, MemberIndex), // used for tag assignment: tag -> first assignment.
 
     // permanent memory in the output
