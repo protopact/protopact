@@ -1249,7 +1249,7 @@ const Loader = struct {
         const util = struct {
             fn handleExplicitTag(
                 builder: *Loader, id: SymbolIndex, tag: u32, member_index: u32, range: ast.Range
-            ) Allocator.Error!Pir.MemberData.Tag {
+            ) Allocator.Error!Pir.FieldData.Tag {
                 const symbol: *const Symbol = &builder.symbols.items[id];
                 const def: *const ast.Struct = symbol.decl.struct_def;
 
@@ -1276,7 +1276,7 @@ const Loader = struct {
                 return nextTag(builder, member_index);
             }
 
-            fn nextTag(builder: *Loader, member_index: u32) Allocator.Error!Pir.MemberData.Tag {
+            fn nextTag(builder: *Loader, member_index: u32) Allocator.Error!Pir.FieldData.Tag {
                 while (true) {
                     const result = try builder.pir_builder.field_tag_seen.getOrPut(builder.pir_builder.next_field_tag);
                     defer builder.pir_builder.next_field_tag += 1;
@@ -1294,7 +1294,7 @@ const Loader = struct {
                 ctx: anytype,
                 parent_symbol_id: SymbolIndex,
                 member_index: u32,
-                comptime cb: fn (*Loader, @TypeOf(ctx), *const Pir.MemberData, u32) Allocator.Error!void
+                comptime cb: fn (*Loader, @TypeOf(ctx), *const Pir.FieldData, u32) Allocator.Error!void
             ) !u32 {
                 const parent_symbol: *const Symbol = &builder.symbols.items[parent_symbol_id];
                 if (parent_symbol.members[member_index].layout == .skip) {
@@ -1309,7 +1309,7 @@ const Loader = struct {
                         var pos: usize = embed_symbol.data.start;
                         for (0..embed_symbol.data.count) |_| {
                             const member_data = Pir.Data.readFromSlice(
-                                Pir.MemberData,
+                                Pir.FieldData,
                                 builder.pir_builder.data.items,
                                 pos,
                             );
@@ -1342,7 +1342,7 @@ const Loader = struct {
                             fn handle(
                                 builder: *Loader,
                                 _: void,
-                                member_data: *const Pir.MemberData,
+                                member_data: *const Pir.FieldData,
                                 initial_index: u32,
                             ) Allocator.Error!void {
                                 if (member_data.tag.style != .explicit) {
@@ -1378,10 +1378,10 @@ const Loader = struct {
                             fn handle(
                                 builder: *Loader,
                                 ctx: CallbackContext,
-                                member_data: *const Pir.MemberData,
+                                member_data: *const Pir.FieldData,
                                 member_index: u32,
                             ) !void {
-                                const tag: Pir.MemberData.Tag = try if (member_data.tag.style == .explicit)
+                                const tag: Pir.FieldData.Tag = try if (member_data.tag.style == .explicit)
                                     util.handleExplicitTag(
                                         builder,
                                         ctx.symbol_id,
@@ -1392,11 +1392,12 @@ const Loader = struct {
                                 else
                                     util.nextTag(builder, member_index);
 
-                                const new_member_data: Pir.MemberData = .{
+                                const new_member_data: Pir.FieldData = .{
                                     .name = member_data.name,
                                     .tag = tag,
                                     .data_type = member_data.data_type,
                                     .annotations = member_data.annotations,
+                                    .layout = member_data.layout,
                                 };
                                 try builder.pir_builder.data.appendSlice(
                                     builder.allocator_output,
@@ -1416,18 +1417,22 @@ const Loader = struct {
                     .field => |f| {
                         // TODO: need to include the field layout. maybe the layout doesn't indicate skip and we use
                         //       a separate field for that?
-                        if (symbol.members[index].layout == .skip) {
-                            continue;
-                        }
-                        const tag: Pir.MemberData.Tag = try if (f.tag) |tag| 
+                        const layout: Pir.FieldData.Layout = switch (symbol.members[index].layout) {
+                            .indirect => .indirect,
+                            .inlined => .inlined,
+                            .skip => continue,
+                        };
+                        const tag: Pir.FieldData.Tag = try if (f.tag) |tag| 
                             util.handleExplicitTag(self, symbol_id, tag, @intCast(index), f.name.range)
                         else
                             util.nextTag(self, @intCast(index));
-                        const member_data: Pir.MemberData = .{
+
+                        const member_data: Pir.FieldData = .{
                             .name = try self.pir_builder.reserveStringId(f.name.value),
                             .tag = tag,
                             .data_type = symbol.members[index].ref,
                             .annotations = self.pir_builder.reserveAnnotationId(f.annotations.values),
+                            .layout = layout,
                         };
                         try self.pir_builder.data.appendSlice(
                             self.allocator_output,

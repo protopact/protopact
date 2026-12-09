@@ -14,7 +14,7 @@ pub const Symbol = struct {
     data: Data.Slice,
 };
 
-pub const MemberData = struct {
+pub const FieldData = struct {
     pub const Tag = struct {
         pub const Style = enum { assigned, explicit };
         pub const Value = u32;
@@ -23,9 +23,23 @@ pub const MemberData = struct {
         style: Style,
     };
 
+    /// Layout denotes the data layout of a field/member.
+    pub const Layout = enum {
+        /// Indicates the data can be embedded into the parent layout. A pointer can be used to represent this
+        /// data, it does not direct whether or use pointers or not. This is left for the generators to decide.
+        inlined,
+        /// Indicates the data can be referred to but cannot be embedded and requires an indirection.
+        /// This means a pointer must be used. Note that nullable data type does not necessarily mean
+        /// an indirect layout; it is left up to the generators to decide whether to use pointers or
+        /// value types but if there is a circular dependency, a pointer is needed otherwise most language
+        /// refuse to compile such code.
+        indirect,
+    };
+
     name: types.StringIndex,
     tag: Tag,
     data_type: types.Type.Ref,
+    layout: Layout,
     annotations: types.AnnotationIndex,
 };
 
@@ -75,7 +89,7 @@ pub const Builder = struct {
     next_annotation_id: types.AnnotationIndex = .registered(1),
     next_field_tag: u32 = 1,
     field_name_seen: std.StringHashMap(MemberIndex), // used by buildSymbol() to detect field name overlap.
-    field_tag_seen: std.AutoHashMap(MemberData.Tag.Value, MemberIndex), // used for tag assignment: tag -> first assignment.
+    field_tag_seen: std.AutoHashMap(FieldData.Tag.Value, MemberIndex), // used for tag assignment: tag -> first assignment.
 
     // permanent memory in the output
     strings: std.ArrayList(u8) = .empty,
@@ -135,7 +149,7 @@ test "Data Access" {
     var writer: std.ArrayList(u32) = .empty;
     defer writer.deinit(t.allocator);
 
-    const value: MemberData = .{
+    const value: FieldData = .{
         .annotations = 1,
         .data_type = .{ .index = 2, .nullable = true },
         .name = 3,
@@ -146,7 +160,7 @@ test "Data Access" {
     std.log.err("{any}", .{ writer.items });
 
     const data: Data = .{ .payload = writer.items };
-    const result = data.read(MemberData, 0);
+    const result = data.read(FieldData, 0);
     try t.expectEqual(value, result.data.*);
-    try t.expectEqual(@sizeOf(MemberData) / 4, result.next);
+    try t.expectEqual(@sizeOf(FieldData) / 4, result.next);
 }
