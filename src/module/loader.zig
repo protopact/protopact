@@ -349,12 +349,7 @@ const Loader = struct {
     dependencies: SymbolDependencies = .{}, // prepared in phase 2
     pir_builder: Pir.Builder, // prepared in phases 3 and 4
 
-    // TODO : turn these into enums so that optionals are a possibility.
-
     // TODO: include spans as well.
-
-
-
     // TODO: add import not used errors
 
     fn init(allocator: Allocator, io: std.Io, opts: LoadOpts) Loader {

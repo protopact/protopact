@@ -72,7 +72,7 @@ pub const Builder = struct {
 
     // transient state while building the pir
     string_store: std.StringHashMap(types.StringIndex),
-    next_annotation_id: types.AnnotationIndex = 1,
+    next_annotation_id: types.AnnotationIndex = .registered(1),
     next_field_tag: u32 = 1,
     field_name_seen: std.StringHashMap(MemberIndex), // used by buildSymbol() to detect field name overlap.
     field_tag_seen: std.AutoHashMap(MemberData.Tag.Value, MemberIndex), // used for tag assignment: tag -> first assignment.
@@ -120,8 +120,12 @@ pub const Builder = struct {
     }
 
     pub inline fn reserveAnnotationId(self: *Builder, annotations: []const ast.AnnotationNode) types.AnnotationIndex {
-        defer self.next_annotation_id += if (annotations.len == 0) 0 else 1;
-        return if (annotations.len == 0) 0 else self.next_annotation_id;
+        if (annotations.len == 0) {
+            return .none;
+        }
+
+        defer self.next_annotation_id.increment();
+        return self.next_annotation_id;
     }
 };
 

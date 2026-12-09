@@ -33,7 +33,18 @@ pub const TypeIndex = enum (u31) {
     }
 };
 pub const PackageIndex = u32;
-pub const AnnotationIndex = u32;
+pub const AnnotationIndex = enum (u32) {
+    none = 0,
+    _,
+
+    pub fn registered(value: u32) AnnotationIndex {
+        return @fromBackingInt(value);
+    }
+
+    pub fn increment(self: *AnnotationIndex) void {
+        self.* = @fromBackingInt(@backingInt(self.*) + 1);
+    }
+};
 pub const StringIndex = u32;
 
 pub const SymbolKind = enum(u8) {
