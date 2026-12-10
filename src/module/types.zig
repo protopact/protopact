@@ -40,10 +40,6 @@ pub const AnnotationIndex = enum (u32) {
     pub fn registered(value: u32) AnnotationIndex {
         return @fromBackingInt(value);
     }
-
-    pub fn increment(self: *AnnotationIndex) void {
-        self.* = @fromBackingInt(@backingInt(self.*) + 1);
-    }
 };
 pub const StringIndex = u32;
 

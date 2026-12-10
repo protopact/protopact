@@ -138,7 +138,7 @@ pub const Builder = struct {
             return .none;
         }
 
-        defer self.next_annotation_id.increment();
+        defer self.next_annotation_id = @fromBackingInt(@backingInt(self.next_annotation_id) + 1);
         return self.next_annotation_id;
     }
 };
