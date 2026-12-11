@@ -1340,6 +1340,7 @@ const Loader = struct {
                 return 0;
             }
         };
+        self.pir_builder.reset();
 
         const symbol: *const Symbol = &self.symbols.items[symbol_index];
         const decl: *const ast.Struct = symbol.decl.struct_def;
