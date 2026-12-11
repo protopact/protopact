@@ -96,7 +96,7 @@ pub const ModuleError = struct {
         field_tag_conflict: struct {
             tag: u32,
             first_assignment_range: ast.Range, // field or embed that contains this explicit assignment
-            symbol_id: types.SymbolIndex,
+            symbol_index: types.SymbolIndex,
         },
     };
 
@@ -135,7 +135,7 @@ const SymbolDependencies = struct {
     const Dependency = packed struct (u48) {
         source_member_index: MemberIndex,
         strong: bool,
-        symbol_id: SymbolIndex,
+        symbol_index: SymbolIndex,
     };
 
     const Compare = struct {
@@ -164,10 +164,10 @@ const SymbolDependencies = struct {
         return @intCast(self.symbols.items.len - 1);
     }
 
-    fn getDependencies(self: *const SymbolDependencies, symbol_id: SymbolIndex) []const Dependency {
-        std.debug.assert(symbol_id < self.symbolCount());
-        const index_start = self.symbols.items[@intCast(symbol_id)];
-        const index_end = self.symbols.items[@intCast(symbol_id + 1)];
+    fn getDependencies(self: *const SymbolDependencies, symbol_index: SymbolIndex) []const Dependency {
+        std.debug.assert(symbol_index < self.symbolCount());
+        const index_start = self.symbols.items[@intCast(symbol_index)];
+        const index_end = self.symbols.items[@intCast(symbol_index + 1)];
         return self.targets.items[index_start..index_end];
     }
 };
@@ -416,9 +416,9 @@ const Loader = struct {
         symbol_ptr.file_index = file_index;
         symbol_ptr.module = module;
 
-        const symbol_id: SymbolIndex = @intCast(self.symbols.items.len - 1);
-        result.value_ptr.* = symbol_id;
-        try module.symbols.append(self.allocator_scratch, symbol_id);
+        const symbol_index: SymbolIndex = @intCast(self.symbols.items.len - 1);
+        result.value_ptr.* = symbol_index;
+        try module.symbols.append(self.allocator_scratch, symbol_index);
         return .{ .symbol = symbol_ptr, .found_existing = false };
     }
 
@@ -485,9 +485,9 @@ const Loader = struct {
             }
 
             inline fn ensureKind(
-                s: *Loader, file: *const File, symbol_id: SymbolIndex, range: ast.Range
+                s: *Loader, file: *const File, symbol_index: SymbolIndex, range: ast.Range
             ) Allocator.Error!?SymbolIndex {
-                const target: *const Symbol = &s.symbols.items[symbol_id];
+                const target: *const Symbol = &s.symbols.items[symbol_index];
                 const actual_kind = target.decl.kind();
                 if (!opts.accepted_kinds.contains(actual_kind)) {
                     const details: ModuleError.Details = .{
@@ -495,7 +495,7 @@ const Loader = struct {
                     };
                     return err(s, file, details, range);
                 }
-                return symbol_id;
+                return symbol_index;
             }
 
             inline fn findSymbol(s: *Loader, items: []const SymbolIndex, name: []const u8) ?SymbolIndex {
@@ -509,8 +509,8 @@ const Loader = struct {
         const file: *File = self.getFile(symbol.file_index);
         if (keypath.markers.len == 0) {
             // Local search only
-            if (util.findSymbol(self, symbol.module.symbols.items, keypath.content)) |symbol_id| {
-                return util.ensureKind(self, file, symbol_id, keypath.range);
+            if (util.findSymbol(self, symbol.module.symbols.items, keypath.content)) |symbol_index| {
+                return util.ensureKind(self, file, symbol_index, keypath.range);
             }
 
             // No symbol matching the name is found, see if there exists an import matching the same name.
@@ -526,8 +526,8 @@ const Loader = struct {
         var node: *Node = blk: {
             const first_segment = keypath_it.next() orelse @panic("non-zero marker length keypath yields no segment");
             if (comptime opts.accept_superfluous_segments) {
-                if (util.findSymbol(self, symbol.module.symbols.items, first_segment.content)) |symbol_id| {
-                    return util.ensureKind(self, file, symbol_id, first_segment.range);
+                if (util.findSymbol(self, symbol.module.symbols.items, first_segment.content)) |symbol_index| {
+                    return util.ensureKind(self, file, symbol_index, first_segment.range);
                 }
             }
             if (file.findImport(first_segment.content)) |import| {
@@ -539,13 +539,13 @@ const Loader = struct {
         while (keypath_it.next()) |segment| {
             node = node.resolveModule(segment.content) orelse  {
                 // either find a symbol or return an error.
-                if (util.findSymbol(self, node.symbols.items, segment.content)) |symbol_id| {
+                if (util.findSymbol(self, node.symbols.items, segment.content)) |symbol_index| {
                     if (comptime !opts.accept_superfluous_segments) {
                         if (keypath_it.next()) |next_segment| {
                             return util.err(self, file, .unknown_member, next_segment.range);
                         }
                     }
-                    return util.ensureKind(self, file, symbol_id, segment.range);
+                    return util.ensureKind(self, file, symbol_index, segment.range);
                 }
                 return util.err(self, file, .unknown_member, segment.range);
             };
@@ -808,7 +808,7 @@ const Loader = struct {
                 return TypeIndex.unknown;
             try self.builder.dependencies.targets.append(
                 self.builder.allocator_scratch,
-                .{ .symbol_id = id, .strong = strong, .source_member_index = self.index_member },
+                .{ .symbol_index = id, .strong = strong, .source_member_index = self.index_member },
             );
             return self.builder.types.addType(self.builder.allocator_scratch, .{ .named = id });
         }
@@ -832,7 +832,7 @@ const Loader = struct {
             .embed => |y| if (try self.resolveSymbolAtKeyPath(symbol, y, resolution_opts)) |id| {
                 try self.dependencies.targets.append(
                     self.allocator_scratch,
-                    .{ .symbol_id = id, .strong = true, .source_member_index = @fromBackingInt(@intCast(index)) }
+                    .{ .symbol_index = id, .strong = true, .source_member_index = @fromBackingInt(@intCast(index)) }
                 );
                 symbol.members[index] = .{
                     .ref = .{
@@ -883,7 +883,7 @@ const Loader = struct {
             if (try self.resolveSymbolAtKeyPath(symbol, value, resolution_opts)) |id| {
                 try self.dependencies.targets.append(
                     self.allocator_scratch,
-                    .{ .symbol_id = id, .strong = true, .source_member_index = .none },
+                    .{ .symbol_index = id, .strong = true, .source_member_index = .none },
                 );
             }
         }
@@ -900,7 +900,7 @@ const Loader = struct {
                 if (try self.resolveSymbolAtKeyPath(symbol, arg.name, resolution_opts)) |id| {
                     try self.dependencies.targets.append(
                         self.allocator_scratch,
-                        .{ .symbol_id = id, .strong = false, .source_member_index = .none },
+                        .{ .symbol_index = id, .strong = false, .source_member_index = .none },
                     );
                 }
             };
@@ -971,7 +971,7 @@ const Loader = struct {
         };
         const Frame = struct {
             // symbol id that needs to get looked at.
-            symbol_id: SymbolIndex,
+            symbol_index: SymbolIndex,
 
             // remaining list of dependencies.
             dependencies: []const SymbolDependencies.Dependency,
@@ -983,7 +983,7 @@ const Loader = struct {
         scc_of: []Index, // scc for any given symbol by id.
         next_index: Index = 0,
         frames: std.ArrayList(Frame),
-        current_symbol_id: SymbolIndex = 0,
+        current_symbol_index: SymbolIndex = 0,
         current_scc_id: Index = 0,
         members: std.ArrayList(SymbolIndex) = .empty,
 
@@ -1008,49 +1008,49 @@ const Loader = struct {
             allocator.free(self.scc_of);
         }
 
-        fn pushFrame(self: *SymbolCycleIterator, allocator: Allocator, symbol_id: SymbolIndex) Allocator.Error!void {
+        fn pushFrame(self: *SymbolCycleIterator, allocator: Allocator, symbol_index: SymbolIndex) Allocator.Error!void {
             const next_frame = try self.frames.addOne(allocator);
-            next_frame.symbol_id = symbol_id;
-            next_frame.dependencies = self.dependencies.getDependencies(symbol_id);
+            next_frame.symbol_index = symbol_index;
+            next_frame.dependencies = self.dependencies.getDependencies(symbol_index);
 
-            const state: *State = &self.states[symbol_id];
+            const state: *State = &self.states[symbol_index];
             state.discovery_index = self.next_index;
             state.low_value = self.next_index;
             state.on_stack = true;
             self.next_index += 1;
-            self.stack.appendAssumeCapacity(symbol_id);
+            self.stack.appendAssumeCapacity(symbol_index);
         }
 
         fn handleFrame(self: *SymbolCycleIterator, allocator: Allocator, frame: *Frame) Allocator.Error!bool {
             // process the frame!
-            const state: *State = &self.states[frame.symbol_id];
+            const state: *State = &self.states[frame.symbol_index];
             
             while (frame.dependencies.len != 0) {
                 // process
-                const symbol_id_dep: SymbolIndex = frame.dependencies[0].symbol_id;
+                const symbol_index_dep: SymbolIndex = frame.dependencies[0].symbol_index;
 
                 // Find the next dependency.
                 var skip: usize = 1;
-                while (skip < frame.dependencies.len and frame.dependencies[skip].symbol_id == symbol_id_dep) {
+                while (skip < frame.dependencies.len and frame.dependencies[skip].symbol_index == symbol_index_dep) {
                     skip += 1;
                 }
                 frame.dependencies = frame.dependencies[skip..];
 
-                const state_dep: *State = &self.states[symbol_id_dep];
+                const state_dep: *State = &self.states[symbol_index_dep];
                 if (state_dep.discovery_index) |discovery_index| {
                     if (state_dep.on_stack) {
                         state.low_value = @min(state.low_value, discovery_index);
                     }
                 } else {
-                    try self.pushFrame(allocator, symbol_id_dep);
+                    try self.pushFrame(allocator, symbol_index_dep);
                     return false;
                 }
             }
 
-            const frame_symbol_id: SymbolIndex = frame.symbol_id;
+            const frame_symbol_index: SymbolIndex = frame.symbol_index;
             _ = self.frames.pop();
             if (self.frames.lastPtr()) |parent_frame| {
-                const parent_state: *State = &self.states[parent_frame.symbol_id];
+                const parent_state: *State = &self.states[parent_frame.symbol_index];
                 parent_state.low_value = @min(parent_state.low_value, state.low_value);
             }
 
@@ -1063,7 +1063,7 @@ const Loader = struct {
                     try self.members.append(allocator, front);
                     self.scc_of[front] = self.current_scc_id;
 
-                    if (front == frame_symbol_id)
+                    if (front == frame_symbol_index)
                         return true;
                 }
             }
@@ -1083,12 +1083,12 @@ const Loader = struct {
                     }
                 }
 
-                for (self.current_symbol_id..self.dependencies.symbolCount()) |idx| {
+                for (self.current_symbol_index..self.dependencies.symbolCount()) |idx| {
                     if (self.states[idx].discovery_index != null)
                         continue;
                     
                     try self.pushFrame(allocator, @intCast(idx));
-                    self.current_symbol_id = @intCast(idx + 1);
+                    self.current_symbol_index = @intCast(idx + 1);
                     break;
                 } else return null;
             }
@@ -1114,11 +1114,13 @@ const Loader = struct {
             visited: []u16,
             stack: std.ArrayList(u16),
 
-            fn addCycleError(it: *@This(), symbol_id: SymbolIndex, dep: *const SymbolDependencies.Dependency) Allocator.Error!void {
-                const symbol: *const Symbol = &it.builder.symbols.items[symbol_id];
+            fn addCycleError(
+                it: *@This(), symbol_index: SymbolIndex, dep: *const SymbolDependencies.Dependency,
+            ) Allocator.Error!void {
+                const symbol: *const Symbol = &it.builder.symbols.items[symbol_index];
                 const file: *const File = it.builder.getFile(symbol.file_index);
                 if (dep.source_member_index.unwrap()) |index_member| {
-                    it.builder.symbols.items[symbol_id].members[index_member].layout = .skip;
+                    it.builder.symbols.items[symbol_index].members[index_member].layout = .skip;
                 } else {
                     // FIX: for the constants, we need to mark the entire symbol as not redemable.
                 }
@@ -1159,26 +1161,26 @@ const Loader = struct {
                 it.stack.appendAssumeCapacity(index);
                 defer it.stack.items.len -= 1;
 
-                const symbol_id: SymbolIndex = it.cycle[index];
-                const deps = it.builder.dependencies.getDependencies(symbol_id);
+                const symbol_index: SymbolIndex = it.cycle[index];
+                const deps = it.builder.dependencies.getDependencies(symbol_index);
                 it.visited[index] = gen;
                 for (deps) |dep| {
-                    const index_next = std.mem.findScalar(SymbolIndex, it.cycle, dep.symbol_id) orelse continue;
+                    const index_next = std.mem.findScalar(SymbolIndex, it.cycle, dep.symbol_index) orelse continue;
                     if (!dep.strong) {
                         if (dep.source_member_index.unwrap()) |index_member| {
-                            it.builder.symbols.items[symbol_id].members[index_member].layout = .indirect;
+                            it.builder.symbols.items[symbol_index].members[index_member].layout = .indirect;
                         }
                         continue;
                     }
                     const value = it.visited[index_next];
                     if (value == gen) {
-                        try it.addCycleError(symbol_id, &dep);
+                        try it.addCycleError(symbol_index, &dep);
                         continue;
                     } else if (value == 0) {
                         try it.visit(@intCast(index_next), gen);
                     }
                 }
-                try it.builder.buildSymbol(symbol_id);
+                try it.builder.buildSymbol(symbol_index);
             }
         };
 
@@ -1224,7 +1226,7 @@ const Loader = struct {
         }
     }
 
-    fn buildSymbol(self: *Loader, symbol_id: SymbolIndex) LoadError!void {
+    fn buildSymbol(self: *Loader, symbol_index: SymbolIndex) LoadError!void {
         // NOTE: RESUME here.
         //       1. Here we want to completely build the symbol aside from the annotations.
         //       2. Then we build the annotations, the structs are all ready we go to the final phase.
@@ -1242,11 +1244,26 @@ const Loader = struct {
         // points to an object that has a name, data_id and annotation_id. Following those keys gives you
         // access to the symbol information. We, then, hand this to the 
 
-        // TODO: I'll have to move the string_store elsewhere because I also need to prepare the packages.
-        //       [claude](https://claude.ai/chat/1c6c450b-6195-4b82-b75f-34d23f33519b)
-        //
+        // TODO: [claude](https://claude.ai/chat/1c6c450b-6195-4b82-b75f-34d23f33519b)
 
+        switch (self.symbols.items[symbol_index].decl) {
+            .struct_def => try self.buildStruct(symbol_index),
+            else => {
+                std.log.info(
+                    "Skipping {s} `{s}` for now",
+                    .{
+                        @tagName(self.symbols.items[symbol_index].decl.kind()),
+                        self.symbols.items[symbol_index].name,
+                    }
+                );
+            }
+        }
+    }
+
+    fn buildStruct(self: *Loader, symbol_index: SymbolIndex) Allocator.Error!void {
         const util = struct {
+            /// Checks whether or not the explicit tag has overlaps with other explicit tags. If it does, fall back
+            /// to getting a new tag assigned instead.
             fn handleExplicitTag(
                 builder: *Loader, id: SymbolIndex, tag: u32, member_index: u32, range: ast.Range
             ) Allocator.Error!Pir.FieldData.Tag {
@@ -1269,7 +1286,7 @@ const Loader = struct {
                         .field_tag_conflict = .{
                             .tag = tag,
                             .first_assignment_range = first_assignment_range,
-                            .symbol_id = id,
+                            .symbol_index = id,
                         },
                     },
                 });
@@ -1289,14 +1306,14 @@ const Loader = struct {
 
             // iterates all of the embed fields of an already processed symbol and returns the count of
             // fields that actually called the callback.
-            fn iterateEmbedFields(
+            inline fn iterateEmbedFields(
                 builder: *Loader,
                 ctx: anytype,
-                parent_symbol_id: SymbolIndex,
+                parent_symbol_index: SymbolIndex,
                 member_index: u32,
-                comptime cb: fn (*Loader, @TypeOf(ctx), *const Pir.FieldData, u32) Allocator.Error!void
+                comptime cb: fn (*Loader, @TypeOf(ctx), *const Pir.FieldData, u32) Allocator.Error!void,
             ) !u32 {
-                const parent_symbol: *const Symbol = &builder.symbols.items[parent_symbol_id];
+                const parent_symbol: *const Symbol = &builder.symbols.items[parent_symbol_index];
                 if (parent_symbol.members[member_index].layout == .skip) {
                     return 0;
                 }
@@ -1324,128 +1341,110 @@ const Loader = struct {
             }
         };
 
-        const symbol: *const Symbol = &self.symbols.items[symbol_id];
-        switch (symbol.decl) {
-            .struct_def => |x| {
-                const ref: *Pir.Symbol = &self.pir_builder.symbols[symbol_id];
-                ref.name = try self.pir_builder.reserveStringId(symbol.name);
-                ref.annotations = self.pir_builder.reserveAnnotationId(x.annotations);
-                ref.kind = .@"struct";
-                ref.data.start = self.pir_builder.data.items.len;
-                ref.data.count = 0;
+        const symbol: *const Symbol = &self.symbols.items[symbol_index];
+        const decl: *const ast.Struct = symbol.decl.struct_def;
+        const ref: *Pir.Symbol = &self.pir_builder.symbols[symbol_index];
+        ref.name = try self.pir_builder.reserveStringId(symbol.name);
+        ref.annotations = self.pir_builder.reserveAnnotationId(decl.annotations);
+        ref.kind = .@"struct";
+        ref.data.start = self.pir_builder.data.items.len;
+        ref.data.count = 0;
 
-                // add all of the tags
-                const def: *const ast.Struct = symbol.decl.struct_def;
-                for (def.members, 0..) |member, index| switch (member) {
-                    .embed => {
-                        const cb = struct {
-                            fn handle(
-                                builder: *Loader,
-                                _: void,
-                                member_data: *const Pir.FieldData,
-                                initial_index: u32,
-                            ) Allocator.Error!void {
-                                if (member_data.tag.style != .explicit) {
-                                    return;
-                                }
-                                const result = try builder.pir_builder.field_tag_seen.getOrPut(member_data.tag.value);
-                                if (result.found_existing) {
-                                    return;
-                                }
-                                result.value_ptr.* = initial_index;
-                            }
-                        }.handle;
-
-                        _ = try util.iterateEmbedFields(self, {}, symbol_id, @intCast(index), cb);
-                    },
-                    .field => |f| if (f.tag) |tag| {
-                        const result = try self.pir_builder.field_tag_seen.getOrPut(tag);
-                        if (result.found_existing) {
-                            continue;
+        // add all of the tags
+        const def: *const ast.Struct = symbol.decl.struct_def;
+        for (def.members, 0..) |member, index| switch (member) {
+            .embed => {
+                const cb = struct {
+                    fn handle(
+                        builder: *Loader, _: void, member_data: *const Pir.FieldData, initial_index: u32,
+                    ) Allocator.Error!void {
+                        if (member_data.tag.style != .explicit) {
+                            return;
                         }
-                        result.value_ptr.* = @intCast(index);
-                    },
-                };
-
-                for (symbol.decl.struct_def.members, 0..) |member, index| switch (member) {
-                    .embed => |e| {
-                        const CallbackContext = struct {
-                            embed: ast.KeyPath,
-                            symbol_id: SymbolIndex,
-                        };
-
-                        const cb = struct {
-                            fn handle(
-                                builder: *Loader,
-                                ctx: CallbackContext,
-                                member_data: *const Pir.FieldData,
-                                member_index: u32,
-                            ) !void {
-                                const tag: Pir.FieldData.Tag = try if (member_data.tag.style == .explicit)
-                                    util.handleExplicitTag(
-                                        builder,
-                                        ctx.symbol_id,
-                                        member_data.tag.value,
-                                        member_index,
-                                        ctx.embed.range,
-                                    )
-                                else
-                                    util.nextTag(builder, member_index);
-
-                                const new_member_data: Pir.FieldData = .{
-                                    .name = member_data.name,
-                                    .tag = tag,
-                                    .data_type = member_data.data_type,
-                                    .annotations = member_data.annotations,
-                                    .layout = member_data.layout,
-                                };
-                                try builder.pir_builder.data.appendSlice(
-                                    builder.allocator_output,
-                                    Pir.Data.fromValue(&new_member_data),
-                                );
-                            }
-                        }.handle;
-
-                        ref.data.count += try util.iterateEmbedFields(
-                            self,
-                            CallbackContext{ .embed = e, .symbol_id = symbol_id },
-                            symbol_id,
-                            @intCast(index),
-                            cb,
-                        );
-                    },
-                    .field => |f| {
-                        // TODO: need to include the field layout. maybe the layout doesn't indicate skip and we use
-                        //       a separate field for that?
-                        const layout: Pir.FieldData.Layout = switch (symbol.members[index].layout) {
-                            .indirect => .indirect,
-                            .inlined => .inlined,
-                            .skip => continue,
-                        };
-                        const tag: Pir.FieldData.Tag = try if (f.tag) |tag| 
-                            util.handleExplicitTag(self, symbol_id, tag, @intCast(index), f.name.range)
-                        else
-                            util.nextTag(self, @intCast(index));
-
-                        const member_data: Pir.FieldData = .{
-                            .name = try self.pir_builder.reserveStringId(f.name.value),
-                            .tag = tag,
-                            .data_type = symbol.members[index].ref,
-                            .annotations = self.pir_builder.reserveAnnotationId(f.annotations.values),
-                            .layout = layout,
-                        };
-                        try self.pir_builder.data.appendSlice(
-                            self.allocator_output,
-                            Pir.Data.fromValue(&member_data),
-                        );
-                        ref.data.count += 1;
+                        const result = try builder.pir_builder.field_tag_seen.getOrPut(member_data.tag.value);
+                        if (result.found_existing) {
+                            return;
+                        }
+                        result.value_ptr.* = initial_index;
                     }
-                };
+                }.handle;
+
+                _ = try util.iterateEmbedFields(self, {}, symbol_index, @intCast(index), cb);
             },
-            else => {
-                std.log.info("Skipping {s} `{s}` for now", .{ @tagName(symbol.decl.kind()), symbol.name });
+            .field => |f| if (f.tag) |tag| {
+                const result = try self.pir_builder.field_tag_seen.getOrPut(tag);
+                if (result.found_existing) {
+                    continue;
+                }
+                result.value_ptr.* = @intCast(index);
+            },
+        };
+
+        for (symbol.decl.struct_def.members, 0..) |member, index| switch (member) {
+            .embed => |e| {
+                const CallbackContext = struct {
+                    embed: ast.KeyPath,
+                    symbol_index: SymbolIndex,
+                };
+
+                const cb = struct {
+                    fn handle(
+                        builder: *Loader, ctx: CallbackContext, member_data: *const Pir.FieldData, member_index: u32,
+                    ) !void {
+                        const tag: Pir.FieldData.Tag = try if (member_data.tag.style == .explicit)
+                            util.handleExplicitTag(
+                                builder, ctx.symbol_index, member_data.tag.value, member_index, ctx.embed.range,
+                            )
+                        else
+                            util.nextTag(builder, member_index);
+
+                        const new_member_data: Pir.FieldData = .{
+                            .name = member_data.name,
+                            .tag = tag,
+                            .data_type = member_data.data_type,
+                            .annotations = member_data.annotations,
+                            .layout = member_data.layout,
+                        };
+                        try builder.pir_builder.data.appendSlice(
+                            builder.allocator_output,
+                            Pir.Data.fromValue(&new_member_data),
+                        );
+                    }
+                }.handle;
+
+                ref.data.count += try util.iterateEmbedFields(
+                    self,
+                    CallbackContext{ .embed = e, .symbol_index = symbol_index },
+                    symbol_index,
+                    @intCast(index),
+                    cb,
+                );
+            },
+            .field => |f| {
+                const layout: Pir.FieldData.Layout = switch (symbol.members[index].layout) {
+                    .indirect => .indirect,
+                    .inlined => .inlined,
+                    .skip => continue,
+                };
+                const tag: Pir.FieldData.Tag = try if (f.tag) |tag| 
+                    util.handleExplicitTag(self, symbol_index, tag, @intCast(index), f.name.range)
+                else
+                    util.nextTag(self, @intCast(index));
+
+                const member_data: Pir.FieldData = .{
+                    .name = try self.pir_builder.reserveStringId(f.name.value),
+                    .tag = tag,
+                    .data_type = symbol.members[index].ref,
+                    .annotations = self.pir_builder.reserveAnnotationId(f.annotations.values),
+                    .layout = layout,
+                };
+                try self.pir_builder.data.appendSlice(
+                    self.allocator_output,
+                    Pir.Data.fromValue(&member_data),
+                );
+                ref.data.count += 1;
             }
-        }
+        };
     }
 
     fn start(self: *Loader) LoadError!void {
