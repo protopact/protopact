@@ -98,6 +98,14 @@ pub const ModuleError = struct {
             first_assignment_range: ast.Range, // field or embed that contains this explicit assignment
             symbol_index: types.SymbolIndex,
         },
+        field_name_conflict: struct {
+            // TODO: This is a very low quality error, once we have the spans in the Pir
+            //       we should definitely show better error message by showing the chain
+            //       of embeds if necessary to show exactly what field in what embed is responsible.
+            name: []const u8,
+            first_assignment_range: ast.Range,
+            symbol_index: types.SymbolIndex,
+        },
     };
 
     pub const Location = union(enum) {
@@ -1400,6 +1408,31 @@ const Loader = struct {
                         else
                             util.nextTag(builder, member_index);
 
+                        const field_name: []const u8 = builder.pir_builder.resolveString(member_data.name);
+                        const result = try builder.pir_builder.field_name_seen.getOrPut(field_name);
+
+                        if (result.found_existing) {
+                            const original_symbol: *const Symbol = &builder.symbols.items[ctx.symbol_index];
+                            const original_def = original_symbol.decl.struct_def;
+                            const first_assignment_range: ast.Range = switch (original_def.members[result.value_ptr.*]) {
+                                .embed => |z| z.range,
+                                .field => |z| z.name.range,
+                            };
+                            try builder.addError(.{
+                                .path = builder.getFile(original_symbol.file_index).path,
+                                .location = .{ .range = ctx.embed.range },
+                                .details = .{
+                                    .field_name_conflict = .{
+                                        .symbol_index = ctx.symbol_index,
+                                        .name = field_name,
+                                        .first_assignment_range = first_assignment_range,
+                                    },
+                                }
+                            });
+                            return;
+                        }
+                        result.value_ptr.* = member_index;
+
                         const new_member_data: Pir.FieldData = .{
                             .name = member_data.name,
                             .tag = tag,
@@ -1433,6 +1466,29 @@ const Loader = struct {
                 else
                     util.nextTag(self, @intCast(index));
 
+                const name_result = try self.pir_builder.field_name_seen.getOrPut(f.name.value);
+                if (name_result.found_existing) {
+                    const original_symbol: *const Symbol = &self.symbols.items[symbol_index];
+                    const original_def = original_symbol.decl.struct_def;
+                    const first_assignment_range: ast.Range = switch (original_def.members[name_result.value_ptr.*]) {
+                        .embed => |z| z.range,
+                        .field => |z| z.name.range,
+                    };
+                    try self.addError(.{
+                        .path = self.getFile(original_symbol.file_index).path,
+                        .location = .{ .range = f.name.range },
+                        .details = .{
+                            .field_name_conflict = .{
+                                .symbol_index = symbol_index,
+                                .name = f.name.value,
+                                .first_assignment_range = first_assignment_range,
+                            },
+                        }
+                    });
+                    return;
+                }
+                name_result.value_ptr.* = @intCast(index);
+
                 const member_data: Pir.FieldData = .{
                     .name = try self.pir_builder.reserveStringId(f.name.value),
                     .tag = tag,
@@ -1450,6 +1506,7 @@ const Loader = struct {
     }
 
     fn buildProtocol(self: *Loader, symbol_index: SymbolIndex) Allocator.Error!void {
+        self.pir_builder.reset();
         const symbol: *const Symbol = &self.symbols.items[symbol_index];
         _ = symbol;
     }

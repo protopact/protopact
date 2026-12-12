@@ -253,12 +253,34 @@ const ErrorLogger = struct {
                     );
 
                     const first_assignment_start = try ctx.line_map.resolveOffset(x.first_assignment_range.start);
+                    try self.writeLocation(load_error.path, first_assignment_start);
                     try self.endLineAndWriteSourceSpan(
                         ctx,
                         .{ .range = x.first_assignment_range },
                         first_assignment_start,
                     );
                     try self.writeHelp("change one of the tags so they do not overlap");
+                    return;
+                },
+                .field_name_conflict => |x| {
+                    try self.writer.print(
+                        "field name conflict: '{s}' is already defined",
+                        .{ x.name },
+                    );
+                    try self.endLineAndWriteSourceSpan(ctx, loc, start);
+
+                    try self.writer.print(
+                        "{s}--> first assigned at{s}: ",
+                        .{ self.colors.bold_blue, self.colors.reset },
+                    );
+
+                    const first_assignment_start = try ctx.line_map.resolveOffset(x.first_assignment_range.start);
+                    try self.writeLocation(load_error.path, first_assignment_start);
+                    try self.endLineAndWriteSourceSpan(
+                        ctx,
+                        .{ .range = x.first_assignment_range },
+                        first_assignment_start,
+                    );
                     return;
                 },
             }

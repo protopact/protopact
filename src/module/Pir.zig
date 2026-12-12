@@ -147,7 +147,7 @@ pub const Builder = struct {
         return result.value_ptr.*;
     }
 
-    pub fn resolveStringId(self: *const Builder, index: types.StringIndex) []const u8 {
+    pub fn resolveString(self: *const Builder, index: types.StringIndex) []const u8 {
         const len_bytes: [2]u8 = .{ self.strings.items[index], self.strings.items[index+1] };
         const size: u16 = std.mem.readInt(u16, &len_bytes, .native);
         return self.strings.items[index+@sizeOf(u16)..][0..size];
