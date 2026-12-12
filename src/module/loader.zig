@@ -1248,6 +1248,7 @@ const Loader = struct {
 
         switch (self.symbols.items[symbol_index].decl) {
             .struct_def => try self.buildStruct(symbol_index),
+            .protocol_def => try self.buildProtocol(symbol_index),
             else => {
                 std.log.info(
                     "Skipping {s} `{s}` for now",
@@ -1266,7 +1267,7 @@ const Loader = struct {
             /// to getting a new tag assigned instead.
             fn handleExplicitTag(
                 builder: *Loader, id: SymbolIndex, tag: u32, member_index: u32, range: ast.Range
-            ) Allocator.Error!Pir.FieldData.Tag {
+            ) Allocator.Error!Pir.Tag {
                 const symbol: *const Symbol = &builder.symbols.items[id];
                 const def: *const ast.Struct = symbol.decl.struct_def;
 
@@ -1293,7 +1294,7 @@ const Loader = struct {
                 return nextTag(builder, member_index);
             }
 
-            fn nextTag(builder: *Loader, member_index: u32) Allocator.Error!Pir.FieldData.Tag {
+            fn nextTag(builder: *Loader, member_index: u32) Allocator.Error!Pir.Tag {
                 while (true) {
                     const result = try builder.pir_builder.field_tag_seen.getOrPut(builder.pir_builder.next_field_tag);
                     defer builder.pir_builder.next_field_tag += 1;
@@ -1392,7 +1393,7 @@ const Loader = struct {
                     fn handle(
                         builder: *Loader, ctx: CallbackContext, member_data: *const Pir.FieldData, member_index: u32,
                     ) !void {
-                        const tag: Pir.FieldData.Tag = try if (member_data.tag.style == .explicit)
+                        const tag: Pir.Tag = try if (member_data.tag.style == .explicit)
                             util.handleExplicitTag(
                                 builder, ctx.symbol_index, member_data.tag.value, member_index, ctx.embed.range,
                             )
@@ -1427,7 +1428,7 @@ const Loader = struct {
                     .inlined => .inlined,
                     .skip => continue,
                 };
-                const tag: Pir.FieldData.Tag = try if (f.tag) |tag| 
+                const tag: Pir.Tag = try if (f.tag) |tag| 
                     util.handleExplicitTag(self, symbol_index, tag, @intCast(index), f.name.range)
                 else
                     util.nextTag(self, @intCast(index));
@@ -1446,6 +1447,11 @@ const Loader = struct {
                 ref.data.count += 1;
             }
         };
+    }
+
+    fn buildProtocol(self: *Loader, symbol_index: SymbolIndex) Allocator.Error!void {
+        const symbol: *const Symbol = &self.symbols.items[symbol_index];
+        _ = symbol;
     }
 
     fn start(self: *Loader) LoadError!void {

@@ -14,14 +14,15 @@ pub const Symbol = struct {
     data: Data.Slice,
 };
 
-pub const FieldData = struct {
-    pub const Tag = struct {
-        pub const Style = enum { assigned, explicit };
-        pub const Value = u32;
+pub const Tag = struct {
+    pub const Style = enum { assigned, explicit };
+    pub const Value = u32;
 
-        value: Value,
-        style: Style,
-    };
+    value: Value,
+    style: Style,
+};
+
+pub const FieldData = struct {
 
     /// Layout denotes the data layout of a field/member.
     pub const Layout = enum {
@@ -40,6 +41,19 @@ pub const FieldData = struct {
     tag: Tag,
     data_type: types.Type.Ref,
     layout: Layout,
+    annotations: types.AnnotationIndex,
+};
+
+pub const FuncData = struct {
+    pub const Arg = packed struct (u32) {
+        symbol_id: types.SymbolIndex,
+        streaming: bool,
+    };
+
+    name: types.StringIndex,
+    input: ?Arg,
+    output: ?Arg,
+    tag: Tag,
     annotations: types.AnnotationIndex,
 };
 
@@ -89,7 +103,7 @@ pub const Builder = struct {
     next_annotation_id: types.AnnotationIndex = .registered(1),
     next_field_tag: u32 = 1,
     field_name_seen: std.StringHashMap(MemberIndex), // used by buildSymbol() to detect field name overlap.
-    field_tag_seen: std.AutoHashMap(FieldData.Tag.Value, MemberIndex), // used for tag assignment: tag -> first assignment.
+    field_tag_seen: std.AutoHashMap(Tag.Value, MemberIndex), // used for tag assignment: tag -> first assignment.
 
     // permanent memory in the output
     strings: std.ArrayList(u8) = .empty,
