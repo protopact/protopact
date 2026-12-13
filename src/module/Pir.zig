@@ -46,13 +46,13 @@ pub const FieldData = struct {
 
 pub const FuncData = struct {
     pub const Arg = packed struct (u32) {
-        symbol_id: types.SymbolIndex,
+        type_index: types.TypeIndex,
         streaming: bool,
     };
 
     name: types.StringIndex,
-    input: ?Arg,
-    output: ?Arg,
+    input: Arg,
+    output: Arg,
     tag: Tag,
     annotations: types.AnnotationIndex,
 };

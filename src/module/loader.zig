@@ -250,14 +250,17 @@ const Symbol = struct {
             members: []Member,
         },
         enum_def: *const ast.Enum,
-        protocol_def: *const ast.Protocol,
+        protocol: struct {
+            def: *const ast.Protocol,
+            funcs: []Func,
+        },
         constant_def: *const ast.Constant,
 
         fn rangeOfName(self: *const Decl) ast.Range {
             return switch (self.*) {
                 .container => |v| v.def.name.range,
                 .enum_def => |v| v.name.range, 
-                .protocol_def => |v| v.name.range, 
+                .protocol => |v| v.def.name.range, 
                 .constant_def => |v| v.name.range, 
             };
         }
@@ -266,7 +269,7 @@ const Symbol = struct {
             return switch (self.*) {
                 .container => .@"struct",
                 .enum_def => .@"enum", 
-                .protocol_def => .protocol, 
+                .protocol => .protocol, 
                 .constant_def => .@"const", 
             };
         }
@@ -284,13 +287,8 @@ const Symbol = struct {
     };
 
     const Func = struct {
-        const Arg = packed struct (u32) {
-            type_index: TypeIndex,
-            streaming: bool,
-        };
-
-        input: Arg,
-        output: Arg,
+        input: Pir.FuncData.Arg,
+        output: Pir.FuncData.Arg,
     };
 
     name: []const u8,
@@ -910,21 +908,33 @@ const Loader = struct {
         }
     }
 
+    inline fn resolveFuncArg(self: *Loader, symbol: *Symbol, optional_arg: ?ast.FuncArg) !Pir.FuncData.Arg {
+        const arg = optional_arg orelse return .{ .type_index = .void, .streaming = false };
+        const resolution_opts: SymbolResolutionOpts = comptime .{ .accepted_kinds = .initOne(.@"struct") };
+
+        var type_index: TypeIndex = .unknown;
+        if (try self.resolveSymbolAtKeyPath(symbol, arg.name, resolution_opts)) |id| {
+            try self.dependencies.targets.append(
+                self.allocator_scratch,
+                .{ .symbol_index = id, .strong = false, .source_member_index = .none },
+            );
+            type_index = try self.types.addType(self.allocator_scratch, .{ .named = id });
+        }
+        return .{
+            .streaming = arg.streaming,
+            .type_index = type_index,
+        };
+    }
+
     fn bindProtocol(
         self: *Loader, symbol: *Symbol, x: *const ast.Protocol
     ) LoadError!void {
-        const resolution_opts: SymbolResolutionOpts = comptime .{ .accepted_kinds = .initOne(.@"struct") };
+        symbol.decl.protocol.funcs = try self.allocator_scratch.alloc(Symbol.Func, x.funcs.len);
 
-        for (x.funcs) |*y| {
-            const args: [2]?ast.FuncArg = .{ y.input, y.output };
-            inline for (args) |z| if (z) |arg| {
-                if (try self.resolveSymbolAtKeyPath(symbol, arg.name, resolution_opts)) |id| {
-                    try self.dependencies.targets.append(
-                        self.allocator_scratch,
-                        .{ .symbol_index = id, .strong = false, .source_member_index = .none },
-                    );
-                }
-            };
+        for (x.funcs, 0..) |*y, func_index| {
+            const func: *Symbol.Func = &symbol.decl.protocol.funcs[func_index];
+            func.input = try self.resolveFuncArg(symbol, y.input);
+            func.output = try self.resolveFuncArg(symbol, y.output);
         }
     }
 
@@ -973,7 +983,7 @@ const Loader = struct {
                 .container => |x| try self.bindStruct(symbol, x.def),
                 .enum_def => {},
                 .constant_def => |x| try self.bindConstant(symbol, x),
-                .protocol_def => |x| try self.bindProtocol(symbol, x),
+                .protocol => |x| try self.bindProtocol(symbol, x.def),
             }
         }
         self.dependencies.recordNextSymbol();
@@ -1272,7 +1282,7 @@ const Loader = struct {
 
         switch (self.symbols.items[symbol_index].decl) {
             .container => try self.buildContainer(symbol_index),
-            .protocol_def => try self.buildProtocol(symbol_index),
+            .protocol => try self.buildProtocol(symbol_index),
             else => {
                 std.log.info(
                     "Skipping {s} `{s}` for now",
@@ -1525,17 +1535,25 @@ const Loader = struct {
     fn buildProtocol(self: *Loader, symbol_index: SymbolIndex) Allocator.Error!void {
         self.pir_builder.reset();
         const symbol: *const Symbol = &self.symbols.items[symbol_index];
+        const def: *const ast.Protocol = symbol.decl.protocol.def;
+        const ref: *Pir.Symbol = &self.pir_builder.symbols[symbol_index];
+        ref.name = try self.pir_builder.reserveString(symbol.name);
+        ref.annotations = self.pir_builder.reserveAnnotation(def.annotations);
+        ref.kind = .protocol;
+        ref.data.start = self.pir_builder.data.items.len;
+        ref.data.count = 0;
 
-        for (symbol.decl.protocol_def.funcs, 0..) |func_def, index| {
+        for (symbol.decl.protocol.def.funcs, 0..) |func, index| {
+            const func_member: *Symbol.Func = &symbol.decl.protocol.funcs[index];
             const func_data: Pir.FuncData = .{
-                .name = try self.pir_builder.reserveString(func_def.name.value),
-                .input = undefined,
-                .output = undefined,
+                .name = try self.pir_builder.reserveString(func.name.value),
+                .input = func_member.input,
+                .output = func_member.output,
                 .tag = undefined,
-                .annotations = self.pir_builder.reserveAnnotation(func_def.annotations.values),
+                .annotations = self.pir_builder.reserveAnnotation(func.annotations.values),
             };
-            _ = func_data;
-            _ = index;
+            try self.pir_builder.data.appendSlice(self.allocator_output, Pir.Data.fromValue(&func_data));
+            ref.data.count += 1;
         }
     }
 
@@ -1609,7 +1627,10 @@ const Loader = struct {
             _ = try self.registerSymbol(module, enum_def.name.value, file_index, .{ .enum_def = enum_def });
         }
         for (result.document.protocols) |*protocol_def| {
-            _ = try self.registerSymbol(module, protocol_def.name.value, file_index, .{ .protocol_def = protocol_def });
+            const decl: Symbol.Decl = .{
+                .protocol = .{ .def = protocol_def, .funcs = undefined },
+            };
+            _ = try self.registerSymbol(module, protocol_def.name.value, file_index, decl);
         }
         for (result.document.constants) |*constant_def| {
             _ = try self.registerSymbol(module, constant_def.name.value, file_index, .{ .constant_def = constant_def });
