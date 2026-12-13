@@ -245,14 +245,17 @@ const File = struct {
 
 const Symbol = struct {
     const Decl = union(enum) {
-        struct_def: *const ast.Struct,
+        container: struct {
+            def: *const ast.Struct,
+            members: []Member,
+        },
         enum_def: *const ast.Enum,
         protocol_def: *const ast.Protocol,
         constant_def: *const ast.Constant,
 
         fn rangeOfName(self: *const Decl) ast.Range {
             return switch (self.*) {
-                .struct_def => |v| v.name.range,
+                .container => |v| v.def.name.range,
                 .enum_def => |v| v.name.range, 
                 .protocol_def => |v| v.name.range, 
                 .constant_def => |v| v.name.range, 
@@ -261,7 +264,7 @@ const Symbol = struct {
 
         inline fn kind(self: *const Decl) SymbolKind {
             return switch (self.*) {
-                .struct_def => .@"struct",
+                .container => .@"struct",
                 .enum_def => .@"enum", 
                 .protocol_def => .protocol, 
                 .constant_def => .@"const", 
@@ -280,11 +283,20 @@ const Symbol = struct {
         layout: FieldLayout,
     };
 
+    const Func = struct {
+        const Arg = packed struct (u32) {
+            type_index: TypeIndex,
+            streaming: bool,
+        };
+
+        input: Arg,
+        output: Arg,
+    };
+
     name: []const u8,
     module: *Node,
     file_index: u32,
     decl: Decl,
-    members: []Member = &.{},
 };
 
 const SymbolKey = struct {
@@ -832,7 +844,8 @@ const Loader = struct {
             return;
         }
 
-        symbol.members = try self.allocator_scratch.alloc(Symbol.Member, x.members.len);
+        symbol.decl.container.members = try self.allocator_scratch.alloc(Symbol.Member, x.members.len);
+        const members = symbol.decl.container.members;
 
         const resolution_opts: SymbolResolutionOpts = comptime .{ .accepted_kinds = .initOne(.@"struct") };
 
@@ -842,7 +855,7 @@ const Loader = struct {
                     self.allocator_scratch,
                     .{ .symbol_index = id, .strong = true, .source_member_index = @fromBackingInt(@intCast(index)) }
                 );
-                symbol.members[index] = .{
+                members[index] = .{
                     .ref = .{
                         .index = try self.types.addType(self.allocator_scratch, .{ .named = id }),
                         .nullable = false,
@@ -850,7 +863,7 @@ const Loader = struct {
                     .layout = .inlined,
                 };
             } else {
-                symbol.members[index] = .{ .ref = .{ .index = .unknown, .nullable = false }, .layout = .skip };
+                members[index] = .{ .ref = .{ .index = .unknown, .nullable = false }, .layout = .skip };
             },
             .field => |y| {
                 var interner: TypeInterner = .{
@@ -859,7 +872,7 @@ const Loader = struct {
                     .document = document,
                     .index_member = @fromBackingInt(@intCast(index)),
                 };
-                symbol.members[index] = .{
+                members[index] = .{
                     .ref = try interner.resolveType(&y.data_type, true),
                     .layout = .inlined,
                 };
@@ -931,6 +944,7 @@ const Loader = struct {
         // Insert reserved primitives.
         try self.types.map.ensureTotalCapacity(self.allocator_scratch, 128);
         self.types.putAssumeCapacity(.unknown);
+        self.types.putAssumeCapacity(.void);
         self.types.putAssumeCapacity(.{ .primitive = .string });
         self.types.putAssumeCapacity(.{ .primitive = .boolean });
         self.types.putAssumeCapacity(.{ .primitive = .bytes });
@@ -956,7 +970,7 @@ const Loader = struct {
             // FIX: update this with the new dependency code.
             self.dependencies.recordNextSymbol();
             switch (symbol.decl) {
-                .struct_def => |x| try self.bindStruct(symbol, x),
+                .container => |x| try self.bindStruct(symbol, x.def),
                 .enum_def => {},
                 .constant_def => |x| try self.bindConstant(symbol, x),
                 .protocol_def => |x| try self.bindProtocol(symbol, x),
@@ -1128,7 +1142,8 @@ const Loader = struct {
                 const symbol: *const Symbol = &it.builder.symbols.items[symbol_index];
                 const file: *const File = it.builder.getFile(symbol.file_index);
                 if (dep.source_member_index.unwrap()) |index_member| {
-                    it.builder.symbols.items[symbol_index].members[index_member].layout = .skip;
+                    const container = it.builder.symbols.items[symbol_index].decl.container;
+                    container.members[index_member].layout = .skip;
                 } else {
                     // FIX: for the constants, we need to mark the entire symbol as not redemable.
                 }
@@ -1143,7 +1158,7 @@ const Loader = struct {
                     const range: ast.Range = blk: {
                         if (dep.source_member_index.unwrap()) |member_index| {
                             switch (dep_symbol.decl) {
-                                .struct_def => |def| switch (def.members[member_index]) {
+                                .container => |container| switch (container.def.members[member_index]) {
                                     .embed => |keypath| break :blk keypath.range,
                                     .field => |field| break :blk field.range,
                                 },
@@ -1176,7 +1191,8 @@ const Loader = struct {
                     const index_next = std.mem.findScalar(SymbolIndex, it.cycle, dep.symbol_index) orelse continue;
                     if (!dep.strong) {
                         if (dep.source_member_index.unwrap()) |index_member| {
-                            it.builder.symbols.items[symbol_index].members[index_member].layout = .indirect;
+                            const container = it.builder.symbols.items[symbol_index].decl.container;
+                            container.members[index_member].layout = .indirect;
                         }
                         continue;
                     }
@@ -1255,7 +1271,7 @@ const Loader = struct {
         // TODO: [claude](https://claude.ai/chat/1c6c450b-6195-4b82-b75f-34d23f33519b)
 
         switch (self.symbols.items[symbol_index].decl) {
-            .struct_def => try self.buildStruct(symbol_index),
+            .container => try self.buildContainer(symbol_index),
             .protocol_def => try self.buildProtocol(symbol_index),
             else => {
                 std.log.info(
@@ -1269,7 +1285,7 @@ const Loader = struct {
         }
     }
 
-    fn buildStruct(self: *Loader, symbol_index: SymbolIndex) Allocator.Error!void {
+    fn buildContainer(self: *Loader, symbol_index: SymbolIndex) Allocator.Error!void {
         const util = struct {
             /// Checks whether or not the explicit tag has overlaps with other explicit tags. If it does, fall back
             /// to getting a new tag assigned instead.
@@ -1277,7 +1293,7 @@ const Loader = struct {
                 builder: *Loader, id: SymbolIndex, tag: u32, member_index: u32, range: ast.Range
             ) Allocator.Error!Pir.Tag {
                 const symbol: *const Symbol = &builder.symbols.items[id];
-                const def: *const ast.Struct = symbol.decl.struct_def;
+                const def: *const ast.Struct = symbol.decl.container.def;
 
                 const result = try builder.pir_builder.field_tag_seen.getOrPut(tag);
                 if (!result.found_existing or result.value_ptr.* == member_index) {
@@ -1323,10 +1339,11 @@ const Loader = struct {
                 comptime cb: fn (*Loader, @TypeOf(ctx), *const Pir.FieldData, u32) Allocator.Error!void,
             ) !u32 {
                 const parent_symbol: *const Symbol = &builder.symbols.items[parent_symbol_index];
-                if (parent_symbol.members[member_index].layout == .skip) {
+                const parent_container = parent_symbol.decl.container;
+                if (parent_container.members[member_index].layout == .skip) {
                     return 0;
                 }
-                const type_index: TypeIndex = parent_symbol.members[member_index].ref.index;
+                const type_index: TypeIndex = parent_container.members[member_index].ref.index;
                 switch (builder.types.getTypeAssumeSafe(type_index)) {
                     .unknown => {},
                     .named => |id| {
@@ -1352,16 +1369,16 @@ const Loader = struct {
         self.pir_builder.reset();
 
         const symbol: *const Symbol = &self.symbols.items[symbol_index];
-        const decl: *const ast.Struct = symbol.decl.struct_def;
+        const decl: *const ast.Struct = symbol.decl.container.def;
         const ref: *Pir.Symbol = &self.pir_builder.symbols[symbol_index];
-        ref.name = try self.pir_builder.reserveStringId(symbol.name);
-        ref.annotations = self.pir_builder.reserveAnnotationId(decl.annotations);
+        ref.name = try self.pir_builder.reserveString(symbol.name);
+        ref.annotations = self.pir_builder.reserveAnnotation(decl.annotations);
         ref.kind = .@"struct";
         ref.data.start = self.pir_builder.data.items.len;
         ref.data.count = 0;
 
         // add all of the tags
-        const def: *const ast.Struct = symbol.decl.struct_def;
+        const def: *const ast.Struct = symbol.decl.container.def;
         for (def.members, 0..) |member, index| switch (member) {
             .embed => {
                 const cb = struct {
@@ -1390,7 +1407,7 @@ const Loader = struct {
             },
         };
 
-        for (symbol.decl.struct_def.members, 0..) |member, index| switch (member) {
+        for (symbol.decl.container.def.members, 0..) |member, index| switch (member) {
             .embed => |e| {
                 const CallbackContext = struct {
                     embed: ast.KeyPath,
@@ -1413,7 +1430,7 @@ const Loader = struct {
 
                         if (result.found_existing) {
                             const original_symbol: *const Symbol = &builder.symbols.items[ctx.symbol_index];
-                            const original_def = original_symbol.decl.struct_def;
+                            const original_def = original_symbol.decl.container.def;
                             const first_assignment_range: ast.Range = switch (original_def.members[result.value_ptr.*]) {
                                 .embed => |z| z.range,
                                 .field => |z| z.name.range,
@@ -1456,7 +1473,7 @@ const Loader = struct {
                 );
             },
             .field => |f| {
-                const layout: Pir.FieldData.Layout = switch (symbol.members[index].layout) {
+                const layout: Pir.FieldData.Layout = switch (symbol.decl.container.members[index].layout) {
                     .indirect => .indirect,
                     .inlined => .inlined,
                     .skip => continue,
@@ -1469,7 +1486,7 @@ const Loader = struct {
                 const name_result = try self.pir_builder.field_name_seen.getOrPut(f.name.value);
                 if (name_result.found_existing) {
                     const original_symbol: *const Symbol = &self.symbols.items[symbol_index];
-                    const original_def = original_symbol.decl.struct_def;
+                    const original_def: *const ast.Struct = original_symbol.decl.container.def;
                     const first_assignment_range: ast.Range = switch (original_def.members[name_result.value_ptr.*]) {
                         .embed => |z| z.range,
                         .field => |z| z.name.range,
@@ -1490,10 +1507,10 @@ const Loader = struct {
                 name_result.value_ptr.* = @intCast(index);
 
                 const member_data: Pir.FieldData = .{
-                    .name = try self.pir_builder.reserveStringId(f.name.value),
+                    .name = try self.pir_builder.reserveString(f.name.value),
                     .tag = tag,
-                    .data_type = symbol.members[index].ref,
-                    .annotations = self.pir_builder.reserveAnnotationId(f.annotations.values),
+                    .data_type = symbol.decl.container.members[index].ref,
+                    .annotations = self.pir_builder.reserveAnnotation(f.annotations.values),
                     .layout = layout,
                 };
                 try self.pir_builder.data.appendSlice(
@@ -1508,7 +1525,18 @@ const Loader = struct {
     fn buildProtocol(self: *Loader, symbol_index: SymbolIndex) Allocator.Error!void {
         self.pir_builder.reset();
         const symbol: *const Symbol = &self.symbols.items[symbol_index];
-        _ = symbol;
+
+        for (symbol.decl.protocol_def.funcs, 0..) |func_def, index| {
+            const func_data: Pir.FuncData = .{
+                .name = try self.pir_builder.reserveString(func_def.name.value),
+                .input = undefined,
+                .output = undefined,
+                .tag = undefined,
+                .annotations = self.pir_builder.reserveAnnotation(func_def.annotations.values),
+            };
+            _ = func_data;
+            _ = index;
+        }
     }
 
     fn start(self: *Loader) LoadError!void {
@@ -1572,7 +1600,10 @@ const Loader = struct {
         // Create the module entry and go over the symbols and register all of them.
         const module: *Node = try self.getOrCreateModule(file.path);
         for (result.document.structs) |*struct_def| {
-            _ = try self.registerSymbol(module, struct_def.name.value, file_index, .{ .struct_def = struct_def });
+            const decl: Symbol.Decl = .{
+                .container = .{ .def = struct_def, .members = undefined },
+            };
+            _ = try self.registerSymbol(module, struct_def.name.value, file_index, decl);
         }
         for (result.document.enums) |*enum_def| {
             _ = try self.registerSymbol(module, enum_def.name.value, file_index, .{ .enum_def = enum_def });

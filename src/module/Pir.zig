@@ -135,7 +135,7 @@ pub const Builder = struct {
     }
 
     /// Appends to the strings section or gets the id if it is already appended.
-    pub fn reserveStringId(self: *Builder, value: []const u8) Allocator.Error!types.StringIndex {
+    pub fn reserveString(self: *Builder, value: []const u8) Allocator.Error!types.StringIndex {
         const result = try self.string_store.getOrPut(value);
         if (!result.found_existing) {
             const pos = self.strings.items.len;
@@ -153,7 +153,7 @@ pub const Builder = struct {
         return self.strings.items[index+@sizeOf(u16)..][0..size];
     }
 
-    pub inline fn reserveAnnotationId(self: *Builder, annotations: []const ast.AnnotationNode) types.AnnotationIndex {
+    pub inline fn reserveAnnotation(self: *Builder, annotations: []const ast.AnnotationNode) types.AnnotationIndex {
         if (annotations.len == 0) {
             return .none;
         }
